@@ -1,0 +1,3332 @@
+#!/usr/bin/env python3
+"""
+StrmCache - 网盘挂载缓存工具：转发网关 + 剧集下一集预缓存（单进程，仅标准库）.
+
+Components:
+  * Forwarder : STRM route forwarding (config["routes"]): configurable routes
+                (name + listen port + target URL; path prefix is fixed to "/").
+                Supports HTTP streaming, Range, redirects and WebSocket tunnelling.
+  * Media proxy: media-library reverse proxy (config["proxies"], Emby / Jellyfin /
+                飞牛影视). Protocol helpers live in media_proxy.py; playback streams
+                are resolved back to the underlying STRM address so both modules
+                share the same cache keys, and client progress reports are used to
+                trigger prefetch.
+  * Play cache: for entries with cache_play=true, tracked by the bytes actually
+                delivered to clients. When the progress of the current episode reaches
+                cache.trigger_percent, the next episode (resolved from the STRM library
+                by cache.strm_root) is prefetched into cache.dir with 4 parallel
+                Range connections, chunked at 4MB. Subsequent requests are served
+                from local chunks.
+  * Admin     : web UI + JSON API on ADMIN_PORT (default 5210), live config reload.
+"""
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import logging
+import os
+import queue
+import re
+import select
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import media_proxy
+
+# --------------------------------------------------------------------------- constants
+APP_VERSION = "1.0.0"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.environ.get("CONFIG_PATH") or os.path.join(BASE_DIR, "config", "config.json")
+WEB_DIR = os.environ.get("WEB_DIR") or os.path.join(BASE_DIR, "web")
+# 管理界面多页面静态资源：URL 路径 -> (web 目录内文件名, Content-Type)
+WEB_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/routes": ("routes.html", "text/html; charset=utf-8"),
+    "/routes.html": ("routes.html", "text/html; charset=utf-8"),
+    "/proxy": ("proxy.html", "text/html; charset=utf-8"),
+    "/proxy.html": ("proxy.html", "text/html; charset=utf-8"),
+    "/cache": ("cache.html", "text/html; charset=utf-8"),
+    "/cache.html": ("cache.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/common.js": ("common.js", "application/javascript; charset=utf-8"),
+}
+ADMIN_PORT = int(os.environ.get("ADMIN_PORT", "5210"))
+ROUTE_PORT_BASE = 5302  # 旧配置缺少监听端口时的默认起始端口；路径前缀固定为 /
+ALLOWED_CACHE_ROOTS = [
+    os.path.normpath(p)
+    for p in (os.environ.get("ALLOWED_CACHE_ROOTS") or os.path.join(BASE_DIR, "cache")).split(":") if p.strip()
+]
+DEFAULT_CACHE_DIR = os.path.join(ALLOWED_CACHE_ROOTS[0] if ALLOWED_CACHE_ROOTS else "/vol2", "StrmCache")
+DEFAULT_STRM_ROOT = os.environ.get("STRM_ROOT") or "/strm"
+
+PROBE_TIMEOUT = 25.0
+READ_TIMEOUT = 60.0
+PROXY_TIMEOUT = 300.0
+STREAM_BLOCK = 64 * 1024
+INDEX_REFRESH_SEC = 300
+RETRY_COOLDOWN_SEC = 300
+PLAY_STOP_GRACE = 12.0  # 播放流全部断开后等待这段时间，再把播放缓存转为长期保留
+PLAY_SHOW_GRACE = 8.0   # 播放流短暂中断（缓冲换段）期间仍视为正在播放的最长时间
+PLAY_SEEK_GAP = 2.0     # 停顿超过该秒数后再出现的大跨度前跳才算用户 seek（连续缓冲预读不算）
+PLAY_PAUSE_GAP = 3.0    # 播放流静默超过该秒数视为暂停/缓冲，恢复时冻结进度时钟
+EMBY_REPORT_TTL = 45.0  # Emby/Jellyfin 播放进度上报的有效期（秒），过期回退本地时钟
+PLAY_JUMP_TOL = 8 * 1024 * 1024  # 判定 seek 的字节容差
+PREFETCH_WORKERS = 4  # 预取下一集时的 Range 并发连接数
+CHUNK_SIZE_MB = 4     # 缓存分块大小（MB）
+UA_DEFAULT = "Mozilla/5.0 (StrmCache)"
+EXT_BY_CONTENT_TYPE = {
+    "video/mp4": ".mp4",
+    "video/x-matroska": ".mkv",
+    "video/matroska": ".mkv",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-msvideo": ".avi",
+    "video/x-flv": ".flv",
+    "video/mp2t": ".ts",
+    "video/mpeg": ".mpg",
+}
+
+# headers never forwarded on request
+REQ_SKIP = {
+    "host", "connection", "keep-alive", "proxy-connection", "transfer-encoding",
+    "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade",
+    "content-length", "expect",
+}
+# headers never copied verbatim from upstream response
+RESP_SKIP = {
+    "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te",
+    "trailer", "upgrade", "content-length", "server", "date",
+}
+# headers dropped when streaming the play passthrough
+PLAY_SKIP = {
+    "connection", "keep-alive", "proxy-connection", "transfer-encoding",
+    "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade",
+    "server", "date",
+}
+KEEP_UPSTREAM_HEADERS = ("Content-Type", "Content-Disposition", "ETag", "Last-Modified")
+
+
+def default_config() -> dict:
+    return {
+        "cache": {
+            "enabled": True,
+            "prefetch_next": True,
+            "play_prefix": "/api/strm/play/",
+            "dir": DEFAULT_CACHE_DIR,
+            "strm_root": DEFAULT_STRM_ROOT,
+            "trigger_percent": 80,
+            "prefetch_minutes": 3,
+            "max_size_gb": 30,
+        },
+        "routes": [
+            {"name": "OpenList", "listen": 5302, "target": "http://127.0.0.1:5244",
+             "cache_play": False, "enabled": True},
+        ],
+        "proxies": [],
+    }
+
+
+def public_config(cfg: dict) -> dict:
+    c = json.loads(json.dumps(cfg))
+    for section in ("routes", "proxies"):
+        for r in c.get(section, []):
+            r.pop("prefix", None)
+    return c
+
+
+def storage_config(cfg: dict) -> dict:
+    c = json.loads(json.dumps(cfg))
+    for section in ("routes", "proxies"):
+        for r in c.get(section, []):
+            r.pop("prefix", None)
+    return c
+
+
+def get_local_ips() -> list[str]:
+    """Best-effort list of this machine's non-loopback IPv4 addresses (primary first)."""
+    ips: list[str] = []
+
+    def add(ip: str | None):
+        if ip and not ip.startswith("127.") and ":" not in ip and ip not in ips:
+            ips.append(ip)
+
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            add(s.getsockname()[0])
+        finally:
+            s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            add(ip)
+    except OSError:
+        pass
+    return ips or ["127.0.0.1"]
+
+
+def browse_dirs(raw_path: str, fallback: str = "") -> dict:
+    """List sub-directories of a server-side path for the web folder picker."""
+    def roots() -> list[dict]:
+        out: list[dict] = []
+
+        def add(name: str, p: str):
+            p = os.path.abspath(os.path.expanduser(p)) if p else ""
+            if p and os.path.isdir(p) and all(x["path"] != p for x in out):
+                out.append({"name": name, "path": p})
+
+        add("根目录", os.sep)
+        add("家目录", os.path.expanduser("~"))
+        if os.path.isdir("/Volumes"):
+            add("/Volumes", "/Volumes")
+        add("当前配置", fallback)
+        return out
+
+    given = str(raw_path or "").strip()
+    if given:
+        target = os.path.abspath(os.path.expanduser(given))
+    else:
+        fb = os.path.abspath(os.path.expanduser(fallback)) if fallback else ""
+        home = os.path.expanduser("~")
+        target = fb if fb and os.path.isdir(fb) else (home if os.path.isdir(home) else os.sep)
+    base = {"path": target, "parent": None, "dirs": [], "roots": roots(), "error": ""}
+    parent = os.path.dirname(target)
+    base["parent"] = parent if parent and parent != target else None
+    if not os.path.isdir(target):
+        base["error"] = "目录不存在或无法访问"
+        return base
+    dirs: list[dict] = []
+    try:
+        with os.scandir(target) as it:
+            for ent in it:
+                if ent.name.startswith("."):
+                    continue
+                try:
+                    if ent.is_dir(follow_symlinks=True):
+                        dirs.append({"name": ent.name, "path": os.path.join(target, ent.name)})
+                except OSError:
+                    continue
+    except PermissionError:
+        base["error"] = "没有权限读取该目录"
+        return base
+    except OSError as e:
+        base["error"] = f"读取目录失败: {e}"
+        return base
+    dirs.sort(key=lambda d: d["name"].lower())
+    base["dirs"] = dirs[:1000]
+    return base
+
+
+# --------------------------------------------------------------------------- logging
+class LogRing(logging.Handler):
+    def __init__(self, cap: int = 300):
+        super().__init__()
+        self.buf: deque[str] = deque(maxlen=cap)
+        self._ring_lock = threading.Lock()
+
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+        except Exception:
+            msg = record.getMessage()
+        with self._ring_lock:
+            self.buf.append(msg)
+
+    def tail(self, n: int = 80) -> list[str]:
+        with self._ring_lock:
+            return list(self.buf)[-n:]
+
+
+log = logging.getLogger("StrmCache")
+
+
+def setup_logging():
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    ring = LogRing()
+    ring.setFormatter(fmt)
+    log.addHandler(sh)
+    log.addHandler(ring)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    return ring
+
+
+# --------------------------------------------------------------------------- config validation
+class ConfigError(ValueError):
+    pass
+
+
+def _int_field(v, label: str, lo: int, hi: int) -> int:
+    if isinstance(v, bool):
+        raise ConfigError(f"{label} 必须是整数")
+    try:
+        n = int(str(v).strip())
+    except Exception:
+        raise ConfigError(f"{label} 必须是整数")
+    if n < lo or n > hi:
+        raise ConfigError(f"{label} 需在 {lo}~{hi} 之间")
+    return n
+
+
+def _bool_field(v, default=False) -> bool:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def normalize_prefix(raw) -> str:
+    s = str(raw if raw is not None else "/").strip()
+    if not s:
+        s = "/"
+    if not s.startswith("/"):
+        s = "/" + s
+    if s == "/":
+        return "/"
+    if "?" in s or "#" in s or any(ch.isspace() for ch in s):
+        raise ConfigError("路径前缀不能包含空格、? 或 #")
+    if "//" in s:
+        raise ConfigError("路径前缀不能包含连续的 /")
+    while len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    if not re.match(r"^/[A-Za-z0-9_\-./]+$", s):
+        raise ConfigError("路径前缀只支持字母、数字、-、_、.、/")
+    return s
+
+
+def normalize_play_prefix(raw) -> str:
+    s = str(raw if raw is not None else "/api/strm/play/").strip() or "/api/strm/play/"
+    if not s.startswith("/"):
+        s = "/" + s
+    if not s.endswith("/"):
+        s += "/"
+    if "?" in s or "#" in s or "//" in s or any(ch.isspace() for ch in s):
+        raise ConfigError("播放路径前缀不合法")
+    return s
+
+
+def normalize_target(raw) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        raise ConfigError("目标地址不能为空")
+    if "://" not in s:
+        s = "http://" + s
+    u = urlsplit(s)
+    if u.scheme not in ("http", "https"):
+        raise ConfigError(f"目标地址只支持 http/https: {raw}")
+    if not u.hostname:
+        raise ConfigError(f"目标地址无效: {raw}")
+    try:
+        port = u.port
+    except ValueError:
+        raise ConfigError(f"目标端口无效: {raw}")
+    if u.path not in ("", "/") or u.query or u.fragment:
+        raise ConfigError(f"目标地址只填到端口即可（不要带路径/参数）: {raw}")
+    default_port = 443 if u.scheme == "https" else 80
+    port = port or default_port
+    if not (1 <= port <= 65535):
+        raise ConfigError(f"目标端口无效: {raw}")
+    host = u.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port == default_port else f"{host}:{port}"
+    return f"{u.scheme}://{netloc}"
+
+
+def normalize_config(raw, old: dict | None = None) -> dict:
+    if not isinstance(raw, dict):
+        raise ConfigError("配置格式错误")
+
+    # cache settings
+    c_raw = raw.get("cache") if isinstance(raw.get("cache"), dict) else {}
+    old_c = old["cache"] if old else default_config()["cache"]
+
+    def pick(key, default):
+        return c_raw[key] if key in c_raw else default
+
+    cache_dir = str(pick("dir", old_c["dir"]) or "").strip()
+    if not cache_dir:
+        raise ConfigError("缓存目录不能为空")
+    if not os.path.isabs(cache_dir):
+        raise ConfigError("缓存目录必须是绝对路径")
+    cache_dir = os.path.normpath(cache_dir)
+    if not any(
+        cache_dir == root or cache_dir.startswith(root.rstrip("/") + "/") for root in ALLOWED_CACHE_ROOTS
+    ):
+        raise ConfigError(f"缓存目录必须位于允许的路径下: {', '.join(ALLOWED_CACHE_ROOTS)}")
+    if any(cache_dir == root.rstrip("/") for root in ALLOWED_CACHE_ROOTS) or cache_dir == "/":
+        raise ConfigError("缓存目录请使用允许路径下的子目录")
+
+    strm_root = str(pick("strm_root", old_c["strm_root"]) or "").strip()
+    if not strm_root or not os.path.isabs(strm_root):
+        raise ConfigError("STRM 索引目录必须是绝对路径")
+    strm_root = os.path.normpath(strm_root)
+
+    cache = {
+        "enabled": _bool_field(pick("enabled", old_c["enabled"]), True),
+        "prefetch_next": _bool_field(pick("prefetch_next", old_c["prefetch_next"]), True),
+        "play_prefix": normalize_play_prefix(pick("play_prefix", old_c["play_prefix"])),
+        "dir": cache_dir,
+        "strm_root": strm_root,
+        "trigger_percent": _int_field(pick("trigger_percent", old_c["trigger_percent"]), "触发进度", 10, 100),
+        "prefetch_minutes": _int_field(
+            pick("prefetch_minutes", old_c.get("prefetch_minutes", 3)), "预取停止时长", 0, 720
+        ),
+        "max_size_gb": _int_field(pick("max_size_gb", old_c["max_size_gb"]), "缓存上限", 1, 10000),
+    }
+
+    # 旧配置兼容：早期版本把 Emby/Jellyfin 反代也混在 routes 里，首次加载时自动迁移到 proxies
+    if raw.get("proxies") is None and old is None and isinstance(raw.get("routes"), list):
+        kept_routes, migrated_proxies = [], []
+        for r in raw["routes"]:
+            if isinstance(r, dict) and media_proxy.looks_like_library(r.get("name"), r.get("target")):
+                moved = dict(r)
+                moved["kind"] = media_proxy.normalize_kind(moved.get("kind")) or media_proxy.guess_kind(
+                    str(moved.get("name") or ""), str(moved.get("target") or "")
+                )
+                moved["cache_play"] = _bool_field(moved.get("cache_play"), True)
+                migrated_proxies.append(moved)
+            else:
+                kept_routes.append(r)
+        raw = dict(raw)
+        raw["routes"] = kept_routes
+        raw["proxies"] = migrated_proxies
+
+    # routes = STRM 路由转发；proxies = 媒体库反向代理。两者共用监听端口命名空间
+    used_ports: set[int] = set()
+    next_auto = [ROUTE_PORT_BASE]
+
+    def norm_entries(items_raw, old_items, label: str, is_proxy: bool):
+        if items_raw is None:
+            items_raw = old_items
+        if not isinstance(items_raw, list):
+            raise ConfigError(f"{'proxies' if is_proxy else 'routes'} 必须是数组")
+        out = []
+        for i, r in enumerate(items_raw):
+            if not isinstance(r, dict):
+                raise ConfigError(f"第 {i + 1} 个{label}格式错误")
+            name = str(r.get("name") or "").strip()
+            if not name:
+                raise ConfigError(f"第 {i + 1} 个{label}缺少名称")
+            if len(name) > 40:
+                raise ConfigError(f"{label}名称过长（最多 40 字符）: {name}")
+            if r.get("listen") is None or str(r.get("listen")).strip() == "":
+                while next_auto[0] == ADMIN_PORT or next_auto[0] in used_ports:
+                    next_auto[0] += 1
+                if next_auto[0] > 65535:
+                    raise ConfigError("没有可用的监听端口")
+                listen = next_auto[0]
+                next_auto[0] += 1
+            else:
+                listen = _int_field(r.get("listen"), f"{label}「{name}」监听端口", 1024, 65535)
+            if listen == ADMIN_PORT:
+                raise ConfigError(f"{label}「{name}」监听端口 {listen} 与管理端口冲突")
+            if listen in used_ports:
+                raise ConfigError(f"监听端口 {listen} 被多条路由/反向代理重复使用")
+            used_ports.add(listen)
+            target = normalize_target(r.get("target"))
+            entry = {
+                "name": name,
+                "listen": listen,
+                "prefix": "/",
+                "target": target,
+                "cache_play": _bool_field(r.get("cache_play"), True if is_proxy else False),
+                "enabled": _bool_field(r.get("enabled"), True),
+            }
+            if is_proxy:
+                kind = media_proxy.normalize_kind(r.get("kind"))
+                if r.get("kind") not in (None, "") and not kind:
+                    raise ConfigError(f"媒体库反代「{name}」类型无效，仅支持 emby / jellyfin / fnos")
+                entry["kind"] = kind or media_proxy.guess_kind(name, target)
+            out.append(entry)
+        return out
+
+    old_routes = old["routes"] if old else []
+    old_proxies = old.get("proxies", []) if old else []
+    routes = norm_entries(raw.get("routes"), old_routes, "路由", False)
+    proxies = norm_entries(raw.get("proxies"), old_proxies, "媒体库反代", True)
+
+    return {"cache": cache, "routes": routes, "proxies": proxies}
+
+
+# --------------------------------------------------------------------------- upstream helpers
+def parse_target(target: str):
+    u = urlsplit(target if "://" in target else "http://" + target)
+    scheme = u.scheme or "http"
+    host = u.hostname or "127.0.0.1"
+    port = u.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _host_header(scheme: str, host: str, port: int) -> str:
+    default = 443 if scheme == "https" else 80
+    h = f"[{host}]" if ":" in host else host
+    return h if port == default else f"{h}:{port}"
+
+
+def _connect(scheme: str, host: str, port: int, timeout: float):
+    if scheme == "https":
+        ctx = ssl._create_unverified_context()
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _set_nodelay(conn):
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+def resp_read(resp, n: int) -> bytes:
+    """Read up to n bytes as soon as data arrives (avoid waiting for a full block)."""
+    read1 = getattr(resp, "read1", None)
+    if read1 is not None:
+        try:
+            return read1(n)
+        except Exception:
+            pass
+    return resp.read(n)
+
+
+def open_upstream(target: str, method: str, path: str, headers: dict, timeout: float):
+    """Open a request to target, following up to 4 redirects. Returns (conn, resp)."""
+    scheme, host, port = parse_target(target)
+    req_path = path
+    conn = None
+    resp = None
+    for _hop in range(5):
+        conn = _connect(scheme, host, port, timeout)
+        h = {"Host": _host_header(scheme, host, port), "User-Agent": UA_DEFAULT}
+        h.update(headers)
+        try:
+            conn.connect()
+            _set_nodelay(conn)
+            conn.request(method, req_path, headers=h)
+            resp = conn.getresponse()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        if resp.status in (301, 302, 303, 307, 308):
+            loc = resp.getheader("Location")
+            if not loc:
+                return conn, resp
+            try:
+                resp.read(65536)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            u = urlsplit(loc)
+            if not u.hostname:
+                return None, None
+            scheme = u.scheme or scheme
+            host = u.hostname
+            port = u.port or (443 if scheme == "https" else 80)
+            req_path = (u.path or "/") + (("?" + u.query) if u.query else "")
+            continue
+        return conn, resp
+    return conn, resp
+
+
+def probe_upstream(target: str, path: str):
+    """Return (total, headers) for a play URL path via Range 0-1."""
+    conn, resp = open_upstream(target, "GET", path, {"Range": "bytes=0-1", "User-Agent": UA_DEFAULT}, PROBE_TIMEOUT)
+    if conn is None or resp is None:
+        raise RuntimeError("probe failed: no response")
+    try:
+        status = resp.status
+        hdrs = {k: resp.getheader(k) for k in KEEP_UPSTREAM_HEADERS}
+        if status == 206:
+            cr = resp.getheader("Content-Range") or ""
+            m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)", cr)
+            if not m:
+                raise RuntimeError(f"bad Content-Range: {cr!r}")
+            return int(m.group(3)), hdrs
+        if status == 200:
+            cl = resp.getheader("Content-Length")
+            if not cl:
+                raise RuntimeError("200 without Content-Length")
+            return int(cl), hdrs
+        raise RuntimeError(f"probe HTTP {status}")
+    finally:
+        try:
+            resp.read(64)
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- media duration
+def fetch_range(target: str, path: str, start: int, end: int) -> bytes:
+    """Fetch a byte range from upstream (used for lightweight duration probing)."""
+    if end < start:
+        return b""
+    conn, resp = open_upstream(
+        target, "GET", path,
+        {"Range": f"bytes={start}-{end}", "User-Agent": UA_DEFAULT}, PROBE_TIMEOUT,
+    )
+    if conn is None or resp is None or resp.status not in (200, 206):
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return b""
+    try:
+        if resp.status == 200 and start > 0:
+            return b""
+        want = end - start + 1
+        buf = bytearray()
+        while len(buf) < want:
+            chunk = resp_read(resp, min(65536, want - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _ebml_vint(buf: bytes, pos: int, keep_marker: bool = False):
+    if pos >= len(buf):
+        raise ValueError("eof")
+    b = buf[pos]
+    if b == 0:
+        raise ValueError("invalid vint")
+    mask = 0x80
+    length = 1
+    while not (b & mask):
+        mask >>= 1
+        length += 1
+        if length > 8:
+            raise ValueError("vint too long")
+    if pos + length > len(buf):
+        raise ValueError("eof")
+    if keep_marker:
+        val = b
+        for i in range(1, length):
+            val = (val << 8) | buf[pos + i]
+    else:
+        val = b & (mask - 1)
+        for i in range(1, length):
+            val = (val << 8) | buf[pos + i]
+    return val, length
+
+
+def _mkv_duration(buf: bytes) -> float:
+    """Parse Matroska/WebM Info -> Duration (seconds)."""
+    res = {"scale": 1000000, "dur": 0.0}
+
+    def walk(start: int, end: int, depth: int) -> bool:
+        pos = start
+        while pos + 2 <= end and pos < len(buf):
+            try:
+                eid, il = _ebml_vint(buf, pos, True)
+                sz, sl = _ebml_vint(buf, pos + il, False)
+            except ValueError:
+                return False
+            p = pos + il + sl
+            if p > len(buf):
+                return False
+            unknown = sz == (1 << (7 * sl)) - 1
+            child_end = end if unknown else min(end, p + sz)
+            if eid == 0x2AD7B1 and sz <= 8 and p + sz <= len(buf):
+                res["scale"] = int.from_bytes(buf[p:p + sz], "big") or 1000000
+            elif eid == 0x4489 and p + sz <= len(buf):
+                raw = buf[p:p + sz]
+                if len(raw) == 4:
+                    res["dur"] = struct.unpack(">f", raw)[0]
+                elif len(raw) == 8:
+                    res["dur"] = struct.unpack(">d", raw)[0]
+                if res["dur"] > 0:
+                    return True
+            elif eid in (0x18538067, 0x1549A966) and depth < 4 and not unknown:
+                if walk(p, child_end, depth + 1):
+                    return True
+            elif eid == 0x18538067 and unknown and depth < 4:
+                if walk(p, end, depth + 1):
+                    return True
+            if eid == 0x1F43B675:  # Cluster: no more metadata after this
+                return False
+            pos = p + sz
+        return False
+
+    walk(0, len(buf), 0)
+    d = res["dur"]
+    if d <= 0:
+        return 0.0
+    sec = d * res["scale"] / 1e9
+    return sec if 0.5 <= sec <= 86400 else 0.0
+
+
+def _mp4_mvhd_duration(buf: bytes) -> float:
+    idx = 0
+    while True:
+        i = buf.find(b"mvhd", idx)
+        if i < 0:
+            return 0.0
+        p = i + 4
+        try:
+            ver = buf[p]
+            if ver == 0 and p + 20 <= len(buf):
+                timescale = int.from_bytes(buf[p + 12:p + 16], "big")
+                duration = int.from_bytes(buf[p + 16:p + 20], "big")
+            elif ver == 1 and p + 32 <= len(buf):
+                timescale = int.from_bytes(buf[p + 20:p + 24], "big")
+                duration = int.from_bytes(buf[p + 24:p + 32], "big")
+            else:
+                idx = i + 4
+                continue
+        except IndexError:
+            return 0.0
+        if timescale > 0 and duration > 0:
+            sec = duration / timescale
+            if 0.5 <= sec <= 86400:
+                return sec
+        idx = i + 4
+
+
+def _mp4_duration(target: str, path: str, total: int) -> float:
+    pos = 0
+    for _ in range(64):
+        if pos + 8 > total:
+            break
+        hdr = fetch_range(target, path, pos, min(total - 1, pos + 15))
+        if len(hdr) < 8:
+            break
+        size = int.from_bytes(hdr[0:4], "big")
+        typ = hdr[4:8]
+        header = 8
+        if size == 1:
+            if len(hdr) < 16:
+                break
+            size = int.from_bytes(hdr[8:16], "big")
+            header = 16
+        elif size == 0:
+            size = total - pos
+        if size < header:
+            break
+        if typ == b"moov":
+            head = fetch_range(target, path, pos, min(total - 1, pos + min(size, 65536) - 1))
+            return _mp4_mvhd_duration(head)
+        pos += size
+    return 0.0
+
+
+def probe_duration(target: str, path: str, total: int) -> float:
+    if total <= 0:
+        return 0.0
+    head_len = min(total, 256 * 1024)
+    head = fetch_range(target, path, 0, head_len - 1)
+    if len(head) >= 4 and head[:4] == b"\x1a\x45\xdf\xa3":
+        dur = _mkv_duration(head)
+        if dur <= 0 and total > head_len:
+            more = fetch_range(target, path, head_len, min(total - 1, head_len + 768 * 1024 - 1))
+            dur = _mkv_duration(head + more)
+        return dur
+    if len(head) >= 12 and head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip"):
+        dur = _mp4_mvhd_duration(head)
+        if dur > 0:
+            return dur
+        return _mp4_duration(target, path, total)
+    return 0.0
+
+
+# --------------------------------------------------------------------------- helpers
+def natkey(s: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def parse_range_header(value: str, total: int):
+    """Return (start, end) inclusive or None if unsatisfiable / malformed."""
+    if not value:
+        return 0, total - 1
+    m = re.match(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)", value)
+    if not m:
+        return None
+    a, b = m.group(1), m.group(2)
+    if a == "" and b == "":
+        return None
+    if a == "":
+        n = int(b)
+        if n <= 0:
+            return None
+        start = max(0, total - n)
+        end = total - 1
+    else:
+        start = int(a)
+        end = int(b) if b != "" else total - 1
+    if start >= total or end < start:
+        return None
+    end = min(end, total - 1)
+    return start, end
+
+
+def cache_key(target: str, path: str) -> str:
+    return hashlib.sha1(f"{target}|{path}".encode("utf-8")).hexdigest()[:16]
+
+
+def content_disposition_filename(value: str | None) -> str:
+    """从 Content-Disposition 响应头解析文件名（支持 filename* 与 filename）。"""
+    if not value:
+        return ""
+    m = re.search(r"(?i)filename\*\s*=\s*([^']*)'[^']*'([^;]+)", value)
+    if m:
+        charset = (m.group(1) or "utf-8").strip() or "utf-8"
+        raw = m.group(2).strip().strip('"')
+        try:
+            return unquote(raw, encoding=charset, errors="replace")
+        except Exception:
+            return unquote(raw)
+    m = re.search(r'(?i)filename\s*=\s*"([^"]+)"', value) or re.search(r"(?i)filename\s*=\s*([^;]+)", value)
+    if m:
+        raw = m.group(1).strip().strip('"')
+        try:
+            return unquote(raw)
+        except Exception:
+            return raw
+    return ""
+
+
+def video_extension(path: str, headers: dict | None = None) -> str:
+    """真实视频扩展名：优先取 URL 文件名后缀，其次按 Content-Type 推断。"""
+    url_path = unquote(urlsplit(path).path)
+    ext = os.path.splitext(os.path.basename(url_path))[1].lower()
+    if re.fullmatch(r"\.[a-z0-9]{2,5}", ext):
+        return ext
+    ct = ""
+    for k, v in (headers or {}).items():
+        if k.lower() == "content-type" and v:
+            ct = str(v).split(";", 1)[0].strip().lower()
+            break
+    return EXT_BY_CONTENT_TYPE.get(ct, ".mp4")
+
+
+def safe_rel_path(rel: str) -> str:
+    parts = []
+    for part in str(rel).replace("\\", "/").split("/"):
+        part = part.strip()
+        if not part or part in (".", ".."):
+            continue
+        parts.append(part)
+    return "/".join(parts)
+
+
+def entry_disk_bytes(ent: "CacheEntry") -> int:
+    """Actual allocated bytes on disk (sparse files report st_blocks)."""
+    try:
+        st = os.stat(ent.data_path)
+        blocks = getattr(st, "st_blocks", 0)
+        return blocks * 512 if blocks else st.st_size
+    except OSError:
+        return 0
+
+
+def client_addr(handler) -> str:
+    return handler.client_address[0] if handler.client_address else "-"
+
+
+# Known player signatures -> display names. Checked in order (specific before generic).
+_PLAYER_PATTERNS = [
+    (re.compile(r"infuse", re.I), "Infuse"),
+    (re.compile(r"vidhub", re.I), "VidHub"),
+    (re.compile(r"sen\s*player", re.I), "SenPlayer"),
+    (re.compile(r"fileball", re.I), "Fileball"),
+    (re.compile(r"nplayer", re.I), "nPlayer"),
+    (re.compile(r"iina", re.I), "IINA"),
+    (re.compile(r"potplayer", re.I), "PotPlayer"),
+    (re.compile(r"mx\s*player", re.I), "MX Player"),
+    (re.compile(r"exoplayer|exo/", re.I), "ExoPlayer"),
+    (re.compile(r"kodi|xbmc", re.I), "Kodi"),
+    (re.compile(r"vlc", re.I), "VLC"),
+    (re.compile(r"lampa", re.I), "Lampa"),
+    (re.compile(r"emby", re.I), "Emby"),
+    (re.compile(r"jellyfin", re.I), "Jellyfin"),
+    (re.compile(r"plex", re.I), "Plex"),
+    (re.compile(r"mpv", re.I), "mpv"),
+    (re.compile(r"applecoremedia|cfnetwork", re.I), "Apple 播放器"),
+    (re.compile(r"lavf|ffmpeg", re.I), "FFmpeg"),
+    (re.compile(r"edg/", re.I), "Edge"),
+    (re.compile(r"firefox|fxios", re.I), "Firefox"),
+    (re.compile(r"chrome|crios", re.I), "Chrome"),
+    (re.compile(r"safari", re.I), "Safari"),
+    (re.compile(r"okhttp", re.I), "OkHttp 客户端"),
+    (re.compile(r"dalvik", re.I), "Android 客户端"),
+    (re.compile(r"python-requests|python-urllib|python", re.I), "Python 客户端"),
+    (re.compile(r"curl", re.I), "curl"),
+]
+
+
+def detect_player(ua: str) -> str:
+    """Best-effort player/browser name from User-Agent; empty string when unknown."""
+    ua = (ua or "").strip()
+    if not ua:
+        return ""
+    for pat, name in _PLAYER_PATTERNS:
+        if pat.search(ua):
+            return name
+    return ""
+
+
+# --------------------------------------------------------------------------- STRM index
+def _read_strm_line(fp: str) -> str:
+    try:
+        with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                raw = raw.strip()
+                if raw:
+                    return raw
+    except OSError:
+        pass
+    return ""
+
+
+class StrmIndex:
+    def __init__(self, root: str):
+        self.root = root
+        self.lock = threading.Lock()
+        self.refresh_lock = threading.Lock()
+        self.url_to_strm: dict[str, str] = {}
+        self.strm_to_url: dict[str, str] = {}
+        self.unquote_to_strm: dict[str, str] = {}
+        self.rel_to_fp: dict[str, str] = {}
+        self.stem_to_fp: dict[str, str] = {}
+        self.last_refresh = 0.0
+
+    def refresh(self):
+        with self.refresh_lock:
+            t0 = time.time()
+            url_to_strm, strm_to_url, uq = {}, {}, {}
+            rel_to_fp, stem_to_fp = {}, {}
+            files: list[str] = []
+            if os.path.isdir(self.root):
+                for dirpath, _dirnames, filenames in os.walk(self.root):
+                    for fn in filenames:
+                        if fn.lower().endswith(".strm"):
+                            files.append(os.path.join(dirpath, fn))
+            for fp in files:
+                try:
+                    rel = os.path.relpath(fp, self.root).replace("\\", "/")
+                except ValueError:
+                    continue
+                rel_to_fp[rel] = fp
+                stem = os.path.splitext(os.path.basename(fp))[0].strip().lower()
+                if stem:
+                    stem_to_fp.setdefault(stem, fp)
+            lines: list[str] = []
+            if files:
+                # 网络挂载（SMB/NFS）单文件读取延迟高，并发读取显著加快扫描
+                workers = min(32, len(files))
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="strm-scan") as ex:
+                    lines = list(ex.map(_read_strm_line, files))
+            for fp, line in zip(files, lines):
+                if not line:
+                    continue
+                try:
+                    path = urlsplit(line).path
+                except ValueError:
+                    continue
+                if not path:
+                    continue
+                url_to_strm[path] = fp
+                uq[unquote(path)] = fp
+                strm_to_url[fp] = path
+            with self.lock:
+                self.url_to_strm = url_to_strm
+                self.strm_to_url = strm_to_url
+                self.unquote_to_strm = uq
+                self.rel_to_fp = rel_to_fp
+                self.stem_to_fp = stem_to_fp
+                self.last_refresh = time.time()
+            log.info("STRM 索引已刷新: %d 条，用时 %.2fs，目录 %s", len(url_to_strm), time.time() - t0, self.root)
+
+    def maybe_refresh(self):
+        if time.time() - self.last_refresh > INDEX_REFRESH_SEC:
+            self.refresh()
+
+    def lookup(self, raw_path: str):
+        with self.lock:
+            fp = self.url_to_strm.get(raw_path)
+            if fp:
+                return fp
+            return self.unquote_to_strm.get(unquote(raw_path))
+
+    def url_for(self, strm_path: str):
+        with self.lock:
+            return self.strm_to_url.get(strm_path)
+
+    def rel_for(self, raw_path: str) -> str | None:
+        """返回播放地址对应 STRM 文件相对索引根目录的路径（如 影视库/剧集/谷雨/S01E01.strm）。"""
+        fp = self.lookup(raw_path)
+        if not fp:
+            return None
+        return self._rel_of(fp)
+
+    def _rel_of(self, fp: str) -> str | None:
+        try:
+            rel = os.path.relpath(fp, self.root)
+        except ValueError:
+            return None
+        rel = rel.replace("\\", "/")
+        if rel.startswith("../") or rel == "..":
+            return None
+        return rel
+
+    def rel_for_filename(self, name: str) -> str | None:
+        """按视频文件名（如 谷雨 - S01E02.mkv）匹配索引里的 STRM 文件相对路径。"""
+        base = os.path.basename(unquote(name or ""))
+        stem = os.path.splitext(base)[0].strip().lower()
+        if not stem:
+            return None
+        with self.lock:
+            fp = self.stem_to_fp.get(stem)
+        if not fp:
+            return None
+        return self._rel_of(fp)
+
+    def fp_for_any_path(self, raw_path: str) -> str | None:
+        """把媒体服务器返回的绝对路径（如 /vol1/1000/Strm/...）匹配为索引中的 STRM 文件。
+        兼容 NAS 路径前缀与本地挂载点不同的情况，按路径后缀匹配。"""
+        if not raw_path:
+            return None
+        norm = str(raw_path).replace("\\", "/").strip("/")
+        parts = [x for x in norm.split("/") if x]
+        with self.lock:
+            for i in range(len(parts)):
+                cand = "/".join(parts[i:])
+                fp = self.rel_to_fp.get(cand)
+                if fp:
+                    return fp
+        return None
+
+    def next_episode_url(self, raw_path: str):
+        """Resolve the next episode's URL path for a given play URL path."""
+        fp = self.lookup(raw_path)
+        if not fp:
+            return None, None
+        season_dir = os.path.dirname(fp)
+        siblings = []
+        try:
+            for fn in os.listdir(season_dir):
+                if fn.lower().endswith(".strm"):
+                    siblings.append(os.path.join(season_dir, fn))
+        except OSError:
+            return None, None
+        siblings.sort(key=lambda p: natkey(os.path.basename(p)))
+        try:
+            idx = siblings.index(fp)
+        except ValueError:
+            return None, None
+        if idx + 1 < len(siblings):
+            nxt = siblings[idx + 1]
+            return self.url_for(nxt), nxt
+
+        # cross season: series_dir / Season XX / ...
+        series_dir = os.path.dirname(season_dir)
+        if not re.search(r"(season|s\d+|第.*季|季)", os.path.basename(season_dir), re.I):
+            return None, None
+        try:
+            season_dirs = [
+                os.path.join(series_dir, d)
+                for d in os.listdir(series_dir)
+                if os.path.isdir(os.path.join(series_dir, d))
+            ]
+        except OSError:
+            return None, None
+        season_dirs.sort(key=lambda p: natkey(os.path.basename(p)))
+        try:
+            s_idx = season_dirs.index(season_dir)
+        except ValueError:
+            return None, None
+        for nd in season_dirs[s_idx + 1:]:
+            try:
+                files = sorted(
+                    [os.path.join(nd, f) for f in os.listdir(nd) if f.lower().endswith(".strm")],
+                    key=lambda p: natkey(os.path.basename(p)),
+                )
+            except OSError:
+                continue
+            if files:
+                return self.url_for(files[0]), files[0]
+        return None, None
+
+
+# --------------------------------------------------------------------------- cache entry
+class CacheEntry:
+    def __init__(self, key: str, target: str, path: str, rel_path: str, total: int, chunk_size: int,
+                 headers: dict, directory: str, kind: str = "prefetch"):
+        self.key = key
+        self.target = target
+        self.path = path
+        self.kind = kind  # prefetch（长期缓存）| playing（正在播放缓存，停止播放后转为长期保留）
+        self.rel_path = safe_rel_path(rel_path) or (key + ".mp4")
+        self.total = total
+        self.chunk_size = chunk_size
+        self.n_chunks = (total + chunk_size - 1) // chunk_size if total > 0 else 0
+        self.ready = bytearray(self.n_chunks)
+        self.headers = {k: v for k, v in headers.items() if k in KEEP_UPSTREAM_HEADERS and v}
+        self.directory = directory
+        self.data_path = os.path.join(directory, self.rel_path)
+        self.meta_dir = os.path.join(directory, ".meta")
+        self.meta_path = os.path.join(self.meta_dir, key + ".json")
+        self.status = "prefetching" if kind == "prefetch" else "playing"  # prefetching | ready | complete | failed | playing
+        self.created = time.time()
+        self.last_access = time.time()
+        self.last_stream_ts = 0.0
+        self.stop = threading.Event()
+        self.bytes_done = 0
+        self.readers = 0
+        self.meta_lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.written: list[list[int]] = []  # 已写入磁盘的字节区间（合并后）
+        self.trigger_reason = ""
+        self.failed_chunks = 0
+        self.last_meta_save = 0.0
+
+    def mark_written(self, off: int, length: int):
+        """记录 [off, off+length) 已写入磁盘，合并区间并更新就绪分块。"""
+        if length <= 0 or self.total <= 0:
+            return
+        off = max(0, off)
+        end = min(self.total, off + length)
+        if end <= off:
+            return
+        with self.write_lock:
+            out: list[list[int]] = []
+            placed = False
+            for s, e in self.written:
+                if e < off:
+                    out.append([s, e])
+                elif end < s:
+                    if not placed:
+                        out.append([off, end])
+                        placed = True
+                    out.append([s, e])
+                else:
+                    off = min(off, s)
+                    end = max(end, e)
+            if not placed:
+                out.append([off, end])
+            self.written = out
+            self.bytes_done = sum(min(e, self.total) - max(s, 0) for s, e in out)
+            cs = self.chunk_size
+            first_c = max(0, off // cs)
+            last_c = min(self.n_chunks - 1, (end - 1) // cs)
+            for ci in range(first_c, last_c + 1):
+                if self.ready[ci]:
+                    continue
+                cstart = ci * cs
+                cend = min(self.total, cstart + cs)
+                for s, e in out:
+                    if s <= cstart and e >= cend:
+                        self.ready[ci] = 1
+                        break
+
+    def rebuild_ready(self):
+        """根据已写入区间重建就绪分块位图。"""
+        with self.write_lock:
+            self.ready = bytearray(self.n_chunks)
+            cs = self.chunk_size
+            for s, e in self.written:
+                first_c = max(0, s // cs)
+                last_c = min(self.n_chunks - 1, (max(s, e - 1)) // cs)
+                for ci in range(first_c, last_c + 1):
+                    cstart = ci * cs
+                    cend = min(self.total, cstart + cs)
+                    if s <= cstart and e >= cend:
+                        self.ready[ci] = 1
+            self.bytes_done = sum(min(e, self.total) - max(s, 0) for s, e in self.written)
+
+    def save_meta(self, complete: bool):
+        with self.write_lock:
+            written = [list(x) for x in self.written]
+        meta = {
+            "path": self.path,
+            "target": self.target,
+            "key": self.key,
+            "rel_path": self.rel_path,
+            "kind": self.kind,
+            "total": self.total,
+            "chunk_size": self.chunk_size,
+            "n_chunks": self.n_chunks,
+            "headers": self.headers,
+            "written": written,
+            "complete": complete,
+            "status": self.status,
+            "created": self.created,
+            "updated": time.time(),
+        }
+        tmp = self.meta_path + ".tmp"
+        with self.meta_lock:
+            try:
+                os.makedirs(self.meta_dir, exist_ok=True)
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(meta, f)
+                os.replace(tmp, self.meta_path)
+            except OSError as e:
+                log.warning("写入缓存元数据失败 %s: %s", self.meta_path, e)
+
+
+# --------------------------------------------------------------------------- engine
+class Engine:
+    def __init__(self, hub: "Hub"):
+        self.hub = hub
+        self.lock = threading.RLock()
+        self.dir_lock = threading.RLock()
+        self.cache: dict[str, CacheEntry] = {}
+        self.play: dict[str, dict] = {}
+        self.triggered: set[str] = set()
+        self.backoff: dict[str, float] = {}
+        self.durations: dict[str, float] = {}
+        self.duration_pending: set[str] = set()
+        self.duration_failed: set[str] = set()
+        self.stream_seq = 0
+        self.dir = os.path.normpath(hub.cfg["cache"]["dir"])
+        self.index = StrmIndex(hub.cfg["cache"]["strm_root"])
+        # 媒体库反向代理会话状态（认证信息 + itemId 解析缓存），协议适配在 media_proxy.py
+        self.proxy_state = media_proxy.ProxyState()
+        # 客户端上报的真实播放进度（key -> {sec, ts, paused, stopped}），优先于本地时钟
+        self.reports: dict[str, dict] = {}
+        self._report_log: dict[str, tuple] = {}
+
+    # ---- 媒体库反向代理（Emby / Jellyfin / 飞牛影视）与 STRM 缓存的衔接
+    def remember_proxy_auth(self, target: str, handler):
+        """记住客户端访问媒体库时的认证头与 UserId，供服务端解析 itemId→STRM 路径。"""
+        self.proxy_state.remember_auth(target, handler.headers, handler.path)
+
+    def _proxy_get_json(self, target: str, path: str, info: dict):
+        conn = resp = None
+        try:
+            hdrs = media_proxy.api_headers(info, APP_VERSION)
+            conn, resp = open_upstream(target, "GET", path, hdrs, 6.0)
+            if conn is None or resp is None or resp.status != 200:
+                return None
+            raw = resp.read(4 * 1024 * 1024)
+            return json.loads(raw.decode("utf-8", "replace"))
+        except Exception:
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _strm_target_for_path(self, url_path: str, proxy: dict) -> str:
+        """为媒体库解析出的 STRM 播放地址找到对应的 STRM 转发路由目标。"""
+        if not url_path.startswith(self.hub.cfg["cache"]["play_prefix"]):
+            return ""
+        for r in self.hub.cfg.get("routes", []):
+            if not (r.get("enabled") and r.get("cache_play") and r.get("target")):
+                continue
+            if r.get("listen") == proxy.get("listen"):
+                continue
+            return r["target"]
+        return ""
+
+    def resolve_proxy_stream(self, target: str, item_id: str, proxy: dict):
+        """把媒体库播放流（/emby/Videos/{itemId}/stream）解析为底层 STRM 播放地址与网关目标。
+        返回 (strm_target, strm_url_path, strm_file_path)，失败返回 None。"""
+        hit = self.proxy_state.get_item(target, item_id)
+        if hit:
+            return hit
+        info = self.proxy_state.auth_for(target)
+        uid = str(info.get("user_id") or "")
+        if not uid or not (info.get("auth") or info.get("token")):
+            return None
+        data = self._proxy_get_json(target, f"/emby/Users/{uid}/Items/{item_id}", info)
+        if not isinstance(data, dict):
+            return None
+        vol_path = ""
+        for s in data.get("MediaSources") or []:
+            if isinstance(s, dict) and s.get("Path"):
+                vol_path = str(s["Path"])
+                break
+        if not vol_path:
+            vol_path = str(data.get("Path") or "")
+        if not vol_path:
+            return None
+        idx = self.index
+        idx.maybe_refresh()
+        fp = idx.fp_for_any_path(vol_path)
+        if not fp and time.time() - idx.last_refresh > 5:
+            idx.refresh()
+            fp = idx.fp_for_any_path(vol_path)
+        if not fp:
+            return None
+        url_path = idx.url_for(fp)
+        if not url_path:
+            return None
+        strm_target = self._strm_target_for_path(url_path, proxy)
+        if not strm_target:
+            return None
+        res = (strm_target, url_path, fp)
+        self.proxy_state.put_item(target, item_id, res)
+        log.info("媒体库解析播放地址: item=%s -> %s", item_id[:8], os.path.basename(unquote(url_path))[-60:])
+        return res
+
+    def proxy_progress(self, target: str, path: str, body: bytes, proxy: dict):
+        """记录媒体库客户端上报的真实播放进度（PositionTicks）。
+
+        播放器（网易爆米花、飞牛播放器等）在播放时会周期性上报实际播放位置；用它校正
+        StrmCache 的播放进度，避免把播放器的缓冲/预读（或整集提前缓存）当成播放进度。
+        """
+        rep = media_proxy.parse_progress(path, body)
+        if rep is None:
+            return
+        item_id = rep["item_id"]
+        hit = self.proxy_state.get_item(target, item_id)
+        if not hit:
+            hit = self.resolve_proxy_stream(target, item_id, proxy)
+        if not hit:
+            return
+        strm_target, url_path, _fp = hit
+        key = cache_key(strm_target, url_path)
+        now = time.time()
+        fire = None
+        with self.lock:
+            prev = self.reports.get(key) or {}
+            sec = rep["sec"] if rep["sec"] is not None else prev.get("sec")
+            if sec is None:
+                return
+            self.reports[key] = {"sec": float(sec), "ts": now, "paused": rep["paused"], "stopped": rep["stopped"]}
+            st = self.play.get(key)
+            if st is not None:
+                total = float(st.get("total", 0) or 0)
+                st["position"] = self._clock_position(key, st, now)
+                if total > 0:
+                    st["ratio"] = round(st["position"] / total, 4)
+                fire = self._check_trigger_locked(key, st)
+        if fire:
+            self._trigger_next(*fire)
+        self._log_report(key, item_id, float(sec), rep["paused"], rep["stopped"])
+
+    def _log_report(self, key: str, item_id: str, sec: float, paused: bool, stopped: bool):
+        now = time.time()
+        last = self._report_log.get(key)
+        if last and last[0] == paused and last[1] == stopped and now - last[2] < 60.0:
+            return
+        self._report_log[key] = (paused, stopped, now)
+        if stopped:
+            log.info("媒体库进度上报: item=%s 停止 pos=%.1fs", item_id[:8], sec)
+        else:
+            log.info("媒体库进度上报: item=%s pos=%.1fs paused=%s", item_id[:8], sec, paused)
+
+    # ---- lifecycle
+    def start(self):
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+        except OSError as e:
+            log.error("无法创建缓存目录 %s: %s", self.dir, e)
+        self.index.refresh()
+        self._load_existing(self.dir)
+        threading.Thread(target=self._cleanup_loop, name="cleanup", daemon=True).start()
+
+    def _load_existing(self, directory: str):
+        loaded = 0
+        # 旧版本在缓存根目录留下的 <key>.bin / <key>.json 已被实际路径命名取代，直接清理
+        try:
+            for fn in os.listdir(directory):
+                if re.fullmatch(r"[0-9a-f]{16}\.(bin|json|tmp)", fn):
+                    try:
+                        os.unlink(os.path.join(directory, fn))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        meta_dir = os.path.join(directory, ".meta")
+        try:
+            names = os.listdir(meta_dir)
+        except OSError:
+            names = []
+        for fn in names:
+            if not fn.endswith(".json"):
+                continue
+            mp = os.path.join(meta_dir, fn)
+            try:
+                with open(mp, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                target = meta.get("target") or ""
+                path = meta.get("path") or ""
+                key = meta.get("key", "")
+                rel_path = safe_rel_path(meta.get("rel_path") or "")
+                if not target or not path or not rel_path or key != cache_key(target, path):
+                    log.info("忽略无效缓存元数据 %s", fn)
+                    try:
+                        os.unlink(mp)
+                    except OSError:
+                        pass
+                    continue
+                kind = meta.get("kind") or "prefetch"
+                dp = os.path.join(directory, rel_path)
+                if kind == "playing":
+                    # 旧版本或异常退出时正在播放的缓存：保留为长期缓存，不再自动删除
+                    kind = "prefetch"
+                if not os.path.exists(dp) or os.path.getsize(dp) != meta.get("total", -1):
+                    for p in (mp, dp):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+                    continue
+                ent = CacheEntry(key, target, path, rel_path, meta["total"], meta["chunk_size"],
+                                 meta.get("headers") or {}, directory, kind="prefetch")
+                ent.created = meta.get("created", ent.created)
+                ent.written = [
+                    [int(x[0]), int(x[1])] for x in (meta.get("written") or [])
+                    if isinstance(x, (list, tuple)) and len(x) == 2 and int(x[1]) > int(x[0])
+                ]
+                if meta.get("complete"):
+                    ent.written = [[0, int(ent.total)]]
+                    ent.status = "complete"
+                elif meta.get("status") == "ready":
+                    ent.status = "ready"
+                else:
+                    ent.status = "failed"
+                ent.rebuild_ready()
+                if ent.status != "complete" and ent.total > 0 and ent.bytes_done >= ent.total:
+                    ent.status = "complete"
+                with self.lock:
+                    self.cache[key] = ent
+                loaded += 1
+            except Exception as e:  # noqa
+                log.warning("跳过无效缓存元数据 %s: %s", fn, e)
+        log.info("缓存已加载: %d 条，目录 %s", loaded, directory)
+
+    def reconfigure(self, old: dict, new: dict):
+        if new["cache"]["strm_root"] != old["cache"]["strm_root"]:
+            idx = StrmIndex(new["cache"]["strm_root"])
+            idx.refresh()
+            self.index = idx
+        if new["cache"]["dir"] != old["cache"]["dir"]:
+            threading.Thread(target=self._switch_dir, args=(new["cache"]["dir"],), name="switch-dir", daemon=True).start()
+        stop_reason = None
+        if old["cache"]["enabled"] and not new["cache"]["enabled"]:
+            stop_reason = "缓存已关闭"
+        elif old["cache"]["prefetch_next"] and not new["cache"]["prefetch_next"]:
+            stop_reason = "预取下一集已关闭"
+        if stop_reason:
+            self._stop_active_prefetch(stop_reason)
+
+    def _stop_active_prefetch(self, reason: str = ""):
+        with self.lock:
+            ents = [e for e in self.cache.values() if e.kind == "prefetch" and e.status == "prefetching"]
+            for e in ents:
+                e.stop.set()
+        if ents:
+            log.info("停止 %d 个进行中的预取（%s）", len(ents), reason or "配置变更")
+
+    def _switch_dir(self, new_dir: str):
+        new_dir = os.path.normpath(new_dir)
+        with self.dir_lock:
+            with self.lock:
+                ents = [e for e in self.cache.values() if e.status == "prefetching" or e.kind == "playing"]
+                for e in ents:
+                    e.stop.set()
+                self.cache.clear()
+                self.backoff.clear()
+                self.triggered.clear()
+            try:
+                os.makedirs(new_dir, exist_ok=True)
+            except OSError as e:
+                log.error("无法创建新的缓存目录 %s: %s", new_dir, e)
+                return
+            self.dir = new_dir
+            log.info("缓存目录已切换为 %s", new_dir)
+            self._load_existing(new_dir)
+
+    # ---- duration probing & playback tracking
+    def ensure_duration(self, target: str, path: str, total: int, key: str | None = None):
+        if total <= 0:
+            return
+        key = key or cache_key(target, path)
+        with self.lock:
+            if key in self.durations or key in self.duration_pending or key in self.duration_failed:
+                return
+            self.duration_pending.add(key)
+        threading.Thread(
+            target=self._probe_duration_worker, args=(key, target, path, total),
+            name=f"dur-{key[:6]}", daemon=True,
+        ).start()
+
+    def _probe_duration_worker(self, key: str, target: str, path: str, total: int):
+        dur = 0.0
+        try:
+            dur = probe_duration(target, path, total)
+        except Exception as e:  # noqa
+            log.debug("时长探测失败 key=%s: %s", key[:8], e)
+        now = time.time()
+        with self.lock:
+            self.duration_pending.discard(key)
+            if dur > 0:
+                self.durations[key] = dur
+                st = self.play.get(key)
+                if st:
+                    for s in st.get("streams", {}).values():
+                        s["prev_ts"] = now
+                log.info("时长探测: %s 共 %.0f 秒", os.path.basename(unquote(path))[-50:], dur)
+            else:
+                self.duration_failed.add(key)
+
+    def _playback_active(self) -> bool:
+        """True when some client has an open playback stream."""
+        with self.lock:
+            for st in self.play.values():
+                for s in st.get("streams", {}).values():
+                    if s.get("active"):
+                        return True
+        return False
+
+    def _clock_position(self, key: str, st: dict, now: float) -> float:
+        """估算当前播放位置（字节）。
+
+        优先使用客户端上报的真实播放进度（Emby/Jellyfin 系播放器的 PositionTicks）；
+        没有上报时按 1x 平均码率时钟推进，并且不随播放器的缓冲/预读而提前跳变。
+        """
+        total = float(st.get("total", 0) or 0)
+        if total <= 0:
+            return 0.0
+        dur = self.durations.get(key, 0.0)
+        bitrate = (total / dur) if dur > 0 else 0.0
+        read_end = float(st.get("read_end", 0.0) or 0.0)
+        pos = None
+        rep = self.reports.get(key)
+        if rep is not None and bitrate > 0:
+            age = now - float(rep.get("ts", 0.0) or 0.0)
+            sec = rep.get("sec")
+            if age <= EMBY_REPORT_TTL and sec is not None:
+                # 客户端上报的真实播放位置：不再用已读取偏移截断（本地已有缓冲时位置会超前于读取进度）
+                pos = float(sec) * bitrate
+                if not rep.get("paused") and not rep.get("stopped"):
+                    pos += bitrate * max(0.0, age)
+                return max(0.0, min(pos, total))
+        if pos is None:
+            base = float(st.get("clock_pos", 0.0) or 0.0)
+            if bitrate <= 0:
+                # 时长未知（探测中或探测失败）时退化为按已读取到的偏移估算，保证预取触发可用
+                fb = float(st.get("fallback_pos", base) or base)
+                return max(0.0, min(fb, total))
+            ts = float(st.get("clock_ts", now) or now)
+            pos = base + bitrate * max(0.0, now - ts)
+        if read_end > 0:
+            pos = min(pos, read_end)
+        return max(0.0, min(pos, total))
+
+    def _check_trigger_locked(self, key: str, st: dict):
+        """（需持有 self.lock）播放位置达到触发进度时，返回待触发的下一集预取参数。"""
+        c = self.hub.cfg["cache"]
+        if not c["enabled"]:
+            return None
+        if st.get("triggered") or key in self.triggered:
+            return None
+        total = float(st.get("total", 0) or 0)
+        if total <= 0:
+            return None
+        pos = min(float(st.get("position", 0.0) or 0.0), total)
+        ratio = pos / total
+        if ratio < c["trigger_percent"] / 100.0:
+            return None
+        st["triggered"] = True
+        self.triggered.add(key)
+        return key, st.get("target", ""), st.get("path", ""), ratio, st.get("client", "")
+
+    def _stream_begin(self, key: str, target: str, path: str, total: int,
+                      start: int, length: int, client: str, player: str = "") -> int:
+        """Register a real playback stream; small metadata probes return 0 and are ignored."""
+        if total <= 0 or length <= 0:
+            return 0
+        if length <= 512 * 1024 and length < total * 0.02:
+            return 0
+        if start > 0 and start >= total * 0.9:
+            tail_limit = min(16 * 1024 * 1024, max(1024 * 1024, total * 0.02))
+            if length <= tail_limit:
+                return 0
+        now = time.time()
+        req_start = float(start)
+        req_end = float(start + length)
+        with self.lock:
+            st = self.play.get(key)
+            is_new = st is None
+            if is_new:
+                st = {
+                    "target": target, "path": path, "total": total,
+                    "first_ts": now, "last_ts": now, "client": client,
+                    "player": player or "",
+                    "triggered": False, "ratio": 0.0,
+                    "position": req_start, "clock_pos": req_start, "clock_ts": now,
+                    "read_end": req_start, "last_req_start": req_start,
+                    "fallback_pos": req_start,
+                    "active_sid": None, "last_active_ts": now,
+                    "ended_ts": 0.0, "streams": {},
+                }
+                self.play[key] = st
+            st["total"] = total
+            st["client"] = client
+            if player:
+                st["player"] = player
+            st["last_ts"] = now
+            st["ended_ts"] = 0.0
+            self.stream_seq += 1
+            sid = self.stream_seq
+            st["streams"][sid] = {
+                "start": int(start), "length": int(length), "sent": 0,
+                "prev_ts": now, "active": True,
+            }
+            if len(st["streams"]) > 24:
+                for old_sid in sorted(st["streams"])[: len(st["streams"]) - 24]:
+                    if old_sid != st.get("active_sid") and not st["streams"][old_sid].get("active"):
+                        st["streams"].pop(old_sid, None)
+            if is_new:
+                # 新会话从首次请求位置起播
+                st["clock_pos"] = req_start
+                st["clock_ts"] = now
+                st["read_end"] = req_start
+                st["last_req_start"] = req_start
+                old_rep = self.reports.get(key)
+                if old_rep is not None and (
+                    old_rep.get("stopped") or now - float(old_rep.get("ts", 0.0) or 0.0) > EMBY_REPORT_TTL
+                ):
+                    self.reports.pop(key, None)
+            else:
+                read_end = float(st.get("read_end", req_start) or req_start)
+                last_start = float(st.get("last_req_start", req_start) or req_start)
+                gap = now - float(st.get("last_active_ts", now) or now)
+                # 长时间静默后恢复（暂停/缓冲）：时钟按上次活动时刻冻结，不把停顿算成播放进度
+                if gap >= PLAY_PAUSE_GAP:
+                    st["clock_pos"] = self._clock_position(key, st, float(st.get("last_active_ts", now) or now))
+                    st["clock_ts"] = now
+                active_other = any(s.get("active") and osid != sid for osid, s in st["streams"].items())
+                # 播放器的缓冲预读会连续发起大跨度请求（甚至并行多连接），这类前跳不改变播放位置；
+                # 只有「停顿后重新发起」或回跳才视为用户 seek，并按新位置重置时钟。
+                seek = req_start < last_start - PLAY_JUMP_TOL or (
+                    req_start > read_end + PLAY_JUMP_TOL and not active_other and gap >= PLAY_SEEK_GAP
+                )
+                if seek:
+                    st["clock_pos"] = req_start
+                    st["clock_ts"] = now
+                    st["read_end"] = req_start
+                    st["last_req_start"] = req_start
+                    st["fallback_pos"] = req_start
+                    self.reports.pop(key, None)
+                elif req_start > last_start:
+                    st["last_req_start"] = req_start
+            st["position"] = self._clock_position(key, st, now)
+            st["active_sid"] = sid
+            st["last_active_ts"] = now
+            st["ratio"] = round(st["position"] / total, 4)
+        self.ensure_duration(target, path, total, key)
+        return sid
+
+    def _stream_update(self, key: str, sid: int, sent_total: int):
+        """刷新活跃时间，并按播放时钟推进进度；到达触发进度时触发下一集预取。"""
+        if not sid:
+            return
+        now = time.time()
+        fire = None
+        with self.lock:
+            st = self.play.get(key)
+            if st is None:
+                return
+            stream = st["streams"].get(sid)
+            if stream is None:
+                return
+            delta = sent_total - stream["sent"]
+            if delta <= 0:
+                return
+            stream["sent"] = sent_total
+            st["last_ts"] = now
+            st["last_active_ts"] = now
+            if st.get("active_sid") != sid:
+                return
+            total = float(st.get("total", 0) or 0)
+            if total <= 0:
+                return
+            deliv = min(total, float(stream["start"]) + float(sent_total))
+            if deliv > float(st.get("read_end", 0.0) or 0.0):
+                st["read_end"] = deliv
+            if deliv > float(st.get("fallback_pos", 0.0) or 0.0):
+                st["fallback_pos"] = deliv
+            pos = self._clock_position(key, st, now)
+            st["position"] = pos
+            st["ratio"] = round(pos / total, 4)
+            fire = self._check_trigger_locked(key, st)
+        if fire:
+            self._trigger_next(*fire)
+
+    def _stream_end(self, key: str, sid: int):
+        if not sid:
+            return
+        now = time.time()
+        with self.lock:
+            st = self.play.get(key)
+            if not st:
+                return
+            s = st["streams"].get(sid)
+            if s:
+                s["active"] = False
+            active = [osid for osid, x in st["streams"].items() if x.get("active")]
+            if active:
+                if st.get("active_sid") not in active:
+                    st["active_sid"] = active[-1]
+            else:
+                st["ended_ts"] = now
+                ent = self.cache.get(key)
+                if ent is not None and ent.kind == "playing":
+                    ent.last_stream_ts = now
+
+    def _trigger_next(self, key: str, target: str, path: str, ratio: float, client: str):
+        c = self.hub.cfg["cache"]
+        if not c["prefetch_next"]:
+            log.info("TRIGGER 进度=%.1f%% 预取下一集已关闭 path=%s", ratio * 100, os.path.basename(unquote(path))[-60:])
+            return
+        idx = self.index
+        idx.maybe_refresh()
+        next_path, next_strm = idx.next_episode_url(path)
+        if next_path:
+            log.info("TRIGGER 进度=%.1f%% 客户端=%s 当前=%s 下一集=%s", ratio * 100, client,
+                     os.path.basename(unquote(path))[-60:], os.path.basename(next_strm or ""))
+            self.start_prefetch(target, next_path, f"ratio={ratio * 100:.0f}%", trigger_key=key)
+        else:
+            log.info("TRIGGER 进度=%.1f%% 客户端=%s 没有下一集（季/系列末尾）", ratio * 100, client)
+
+    def _release_trigger(self, trigger_key: str | None):
+        if not trigger_key:
+            return
+        with self.lock:
+            self.triggered.discard(trigger_key)
+            st = self.play.get(trigger_key)
+            if st is not None:
+                st["triggered"] = False
+
+    # ---- cache file naming & playing cache
+    def cache_rel_path(self, path: str, headers: dict | None = None, key: str = "") -> str:
+        """把播放地址映射为 STRM 目录下的真实相对路径与真实视频文件名（扩展名取 URL/Content-Type）。"""
+        ext = video_extension(path, headers)
+        if media_proxy.stream_item(path):
+            fn = content_disposition_filename((headers or {}).get("Content-Disposition"))
+            if fn:
+                fn_ext = os.path.splitext(fn)[1].lower()
+                use_ext = fn_ext if re.fullmatch(r"\.[a-z0-9]{2,5}", fn_ext) else ext
+                rel = self.index.rel_for_filename(fn)
+                if rel:
+                    base = rel[:-5] if rel.lower().endswith(".strm") else rel
+                    out = safe_rel_path("_Emby/" + base + use_ext)
+                    if out:
+                        return out
+                name = safe_rel_path(fn).split("/")[-1]
+                prefix = (key[:8] + "_") if key else ""
+                return f"_Emby/{prefix}{name}"
+        rel = self.index.rel_for(path)
+        if rel:
+            base = rel[:-5] if rel.lower().endswith(".strm") else rel
+            out = safe_rel_path(base + ext)
+            if out:
+                return out
+        base_name = os.path.basename(unquote(urlsplit(path).path)) or "video"
+        stem, cur_ext = os.path.splitext(base_name)
+        name = safe_rel_path((stem or "video") + (ext or cur_ext or ".mp4")).split("/")[-1]
+        prefix = (key[:8] + "_") if key else ""
+        return f"_未索引/{prefix}{name}"
+
+    def _ensure_playing(self, key: str, target: str, path: str, total: int,
+                        headers: dict | None, start: int = 0) -> "CacheEntry | None":
+        """播放真实开始时：把预取条目转为播放缓存，或新建播放缓存文件（边播边写）。"""
+        if total <= 0 or not self.hub.cfg["cache"]["enabled"]:
+            return None
+        created = converted = False
+        now = time.time()
+        with self.lock:
+            ent = self.cache.get(key)
+            if ent is not None:
+                if ent.kind == "prefetch":
+                    ent.kind = "playing"
+                    ent.status = "playing"
+                    ent.stop.set()
+                    ent.trigger_reason = "正在播放"
+                    self.backoff.pop(key, None)
+                    converted = True
+                ent.last_access = now
+                ent.last_stream_ts = now
+            else:
+                rel = self.cache_rel_path(path, headers, key)
+                chunk_size = max(1024, CHUNK_SIZE_MB * 1048576)
+                ent = CacheEntry(key, target, path, rel, total, chunk_size, headers or {}, self.dir, kind="playing")
+                ent.trigger_reason = "正在播放"
+                ent.last_access = now
+                ent.last_stream_ts = now
+                self.cache[key] = ent
+                created = True
+        if not (created or converted):
+            return ent
+        try:
+            os.makedirs(os.path.dirname(ent.data_path), exist_ok=True)
+            fd = os.open(ent.data_path, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                if created and os.fstat(fd).st_size != total:
+                    os.ftruncate(fd, total)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            log.warning("无法创建播放缓存文件 %s: %s", ent.data_path, e)
+            with self.lock:
+                if self.cache.get(key) is ent:
+                    self.cache.pop(key, None)
+            return None
+        ent.save_meta(False)
+        if converted:
+            log.info("PLAY 开始播放，取消预缓存并转为播放缓存: %s", ent.rel_path)
+        else:
+            log.info("PLAY 开始播放，创建播放缓存: %s", ent.rel_path)
+        return ent
+
+    def _prefetch_goal_bytes(self, key: str, total: int) -> int:
+        """本次预取需要取到的字节数：达到配置的分钟数阈值即可（0 表示取完整集）。"""
+        c = self.hub.cfg["cache"]
+        goals = [int(total)]
+        mins = int(c.get("prefetch_minutes") or 0)
+        with self.lock:
+            dur = float(self.durations.get(key, 0.0) or 0.0)
+        if mins > 0 and dur > 0:
+            goals.append(max(1, int(total * min(1.0, mins * 60.0 / dur))))
+        return min(goals)
+
+    def _prefetch_reached(self, ent: "CacheEntry", total: int) -> bool:
+        if total <= 0:
+            return True
+        return ent.bytes_done >= self._prefetch_goal_bytes(ent.key, total)
+
+    def _mark_prefetch_ready(self, ent: "CacheEntry", total: int):
+        with self.lock:
+            if ent.kind == "prefetch" and ent.status == "prefetching":
+                ent.status = "complete" if ent.bytes_done >= total else "ready"
+        ent.stop.set()
+
+    def start_prefetch(self, target: str, path: str, reason: str, trigger_key: str | None = None):
+        c = self.hub.cfg["cache"]
+        if not c["enabled"] or not c["prefetch_next"]:
+            self._release_trigger(trigger_key)
+            return
+        key = cache_key(target, path)
+        now = time.time()
+        with self.lock:
+            ent = self.cache.get(key)
+            if ent is not None and (ent.kind == "playing" or ent.status in ("prefetching", "complete", "ready")):
+                return
+            if self.backoff.get(key, 0) > now:
+                return
+            self.backoff[key] = now + RETRY_COOLDOWN_SEC
+        threading.Thread(
+            target=self._prefetch_thread, args=(target, path, reason, trigger_key),
+            name=f"prefetch-{path[-16:]}", daemon=True,
+        ).start()
+
+    def _prefetch_thread(self, target: str, path: str, reason: str, trigger_key: str | None):
+        try:
+            self._prefetch_runner(target, path, reason, trigger_key)
+        except Exception as e:  # noqa
+            log.warning("PREFETCH 失败 path=%s err=%s", path[-60:], e)
+            with self.lock:
+                self.backoff[cache_key(target, path)] = time.time() + RETRY_COOLDOWN_SEC
+            self._release_trigger(trigger_key)
+
+    def _prefetch_runner(self, target: str, path: str, reason: str, trigger_key: str | None):
+        key = cache_key(target, path)
+        workers = PREFETCH_WORKERS
+        chunk_size = max(1024, CHUNK_SIZE_MB * 1048576)
+        t0 = time.time()
+        total, hdrs = probe_upstream(target, path)
+        if total <= 0:
+            log.warning("PREFETCH 跳过 path=%s total=%s", path[-60:], total)
+            self._release_trigger(trigger_key)
+            return
+        self.ensure_duration(target, path, total, key)
+
+        ent = None
+        resume = False
+        directory = None
+        with self.dir_lock:
+            directory = self.dir
+        with self.lock:
+            existing = self.cache.get(key)
+            if existing is not None and (
+                existing.kind == "playing" or existing.status in ("prefetching", "complete")
+            ):
+                return
+            if (
+                existing is not None
+                and existing.status == "failed"
+                and existing.total == total
+                and existing.chunk_size == chunk_size
+                and os.path.exists(existing.data_path)
+            ):
+                ent = existing
+                ent.status = "prefetching"
+                ent.stop.clear()
+                ent.failed_chunks = 0
+                ent.headers = {k: v for k, v in hdrs.items() if k in KEEP_UPSTREAM_HEADERS and v} or ent.headers
+                resume = True
+            else:
+                rel = self.cache_rel_path(path, hdrs, key)
+                ent = CacheEntry(key, target, path, rel, total, chunk_size, hdrs, directory, kind="prefetch")
+                self.cache[key] = ent
+        ent.trigger_reason = reason
+        ent.last_access = time.time()
+
+        try:
+            os.makedirs(os.path.dirname(ent.data_path), exist_ok=True)
+            if resume:
+                fd = os.open(ent.data_path, os.O_RDWR)
+                os.ftruncate(fd, total)
+            else:
+                fd = os.open(ent.data_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                os.ftruncate(fd, total)
+                ent.save_meta(False)
+        except OSError as e:
+            log.warning("PREFETCH 无法创建缓存文件 %s: %s", ent.data_path, e)
+            with self.lock:
+                if self.cache.get(key) is ent:
+                    self.cache.pop(key, None)
+            self._release_trigger(trigger_key)
+            return
+
+        log.info("PREFETCH 开始 reason=%s total=%.2fGB chunks=%d workers=%d resume=%s rel=%s",
+                 reason, total / 1073741824, ent.n_chunks, workers, resume, ent.rel_path)
+        with self.lock:
+            if self.cache.get(key) is not ent or ent.kind != "prefetch":
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return
+
+        q: "queue.Queue[int]" = queue.Queue()
+        pending = 0
+        for i in range(ent.n_chunks):
+            if not ent.ready[i]:
+                q.put(i)
+                pending += 1
+        if pending == 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            ent.mark_written(0, total)
+            if ent.kind == "prefetch":
+                ent.status = "complete"
+                ent.save_meta(True)
+            return
+        progress_mark = [int(ent.bytes_done * 100 / total)]
+
+        class _PrefetchPaused(Exception):
+            pass
+
+        def worker(wid: int):
+            while not ent.stop.is_set() and ent.kind == "prefetch":
+                if self._prefetch_reached(ent, total):
+                    self._mark_prefetch_ready(ent, total)
+                    return
+                try:
+                    idx = q.get_nowait()
+                except queue.Empty:
+                    return
+                if ent.ready[idx]:
+                    continue
+                # Yield bandwidth while a client is actively playing.
+                paused_logged = False
+                while self._playback_active():
+                    if ent.stop.is_set() or ent.kind != "prefetch":
+                        return
+                    if not paused_logged:
+                        paused_logged = True
+                        log.info("PREFETCH 播放中，暂停预取（播放结束后自动继续）")
+                    if ent.stop.wait(0.4):
+                        return
+                start = idx * chunk_size
+                end = min(total - 1, start + chunk_size - 1)
+                want = end - start + 1
+                ok = False
+                aborted = False
+                last_err = None
+                for attempt in range(3):
+                    if ent.stop.is_set() or ent.kind != "prefetch":
+                        break
+                    if self._playback_active():
+                        aborted = True
+                        break
+                    conn = None
+                    try:
+                        conn, resp = open_upstream(
+                            target, "GET", path,
+                            {"Range": f"bytes={start}-{end}", "User-Agent": UA_DEFAULT},
+                            READ_TIMEOUT,
+                        )
+                        if resp is None:
+                            raise RuntimeError("no response")
+                        if resp.status not in (200, 206):
+                            raise RuntimeError(f"HTTP {resp.status}")
+                        if resp.status == 200 and start > 0:
+                            raise RuntimeError("upstream ignored Range")
+                        got = 0
+                        off = start
+                        while got < want:
+                            if ent.stop.is_set() or ent.kind != "prefetch":
+                                raise _PrefetchPaused()
+                            if self._playback_active():
+                                raise _PrefetchPaused()
+                            block = resp.read(min(STREAM_BLOCK, want - got))
+                            if not block:
+                                break
+                            n = os.pwrite(fd, block, off)
+                            off += n
+                            got += n
+                        if got != want:
+                            raise RuntimeError(f"short read {got}/{want}")
+                        ok = True
+                        break
+                    except _PrefetchPaused:
+                        aborted = True
+                        break
+                    except Exception as e:  # noqa
+                        last_err = e
+                        time.sleep(0.8 + attempt * 0.7)
+                    finally:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                if aborted:
+                    if ent.kind == "prefetch":
+                        q.put(idx)
+                        continue
+                    return
+                if ok:
+                    ent.mark_written(start, want)
+                    if self._prefetch_reached(ent, total):
+                        self._mark_prefetch_ready(ent, total)
+                        return
+                    with self.lock:
+                        done = ent.bytes_done
+                    pct = int(done * 100 / total)
+                    if pct >= progress_mark[0] + 10:
+                        progress_mark[0] = pct
+                        elapsed = max(0.1, time.time() - t0)
+                        speed = done / elapsed / 1048576
+                        log.info("PREFETCH %d%% (%.1f/%.1fGB) %.1fMB/s rel=%s",
+                                 pct, done / 1073741824, total / 1073741824, speed, ent.rel_path)
+                else:
+                    ent.failed_chunks += 1
+                    log.warning("PREFETCH 分块 %d 失败 path=%s err=%s", idx, path[-60:], last_err)
+
+        threads = [threading.Thread(target=worker, args=(i,), name=f"pf-w{i}", daemon=True) for i in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        ent.last_access = time.time()
+        if ent.kind != "prefetch":
+            # 已转为播放缓存，状态交给播放流程管理
+            self._release_trigger(trigger_key)
+            return
+        if ent.status in ("ready", "complete"):
+            complete = ent.status == "complete" or ent.bytes_done >= total
+            ent.status = "complete" if complete else "ready"
+            ent.last_meta_save = time.time()
+            ent.save_meta(complete)
+            pct = ent.bytes_done * 100 / total if total > 0 else 0
+            log.info("PREFETCH 达到阈值，停止预取并移出预缓存列表 (%.1f%%) rel=%s", pct, ent.rel_path)
+            self._release_trigger(trigger_key)
+            return
+        stopped = ent.stop.is_set()
+        if ent.failed_chunks == 0 and ent.bytes_done >= total and not stopped:
+            ent.status = "complete"
+            ent.save_meta(True)
+            elapsed = max(0.1, time.time() - t0)
+            log.info("PREFETCH 完成 total=%.2fGB 用时 %.1fs 平均 %.1fMB/s rel=%s",
+                     total / 1073741824, elapsed, total / elapsed / 1048576, ent.rel_path)
+        else:
+            ent.status = "failed"
+            try:
+                ent.save_meta(False)
+            except Exception:  # noqa
+                pass
+            if not stopped:
+                log.warning("PREFETCH 未完成 ready=%.1f%% failed_chunks=%d path=%s",
+                            ent.bytes_done * 100 / total, ent.failed_chunks, path[-60:])
+                with self.lock:
+                    self.backoff[key] = time.time() + RETRY_COOLDOWN_SEC
+            self._release_trigger(trigger_key)
+
+    # ---- serving play requests
+    # ---- STRM 路由转发模块：播放路径缓存
+    def serve_play(self, handler: "GatewayHandler", route: dict, rest: str, head_only: bool):
+        """STRM 路由转发：仅对 cache.play_prefix 下的播放路径启用缓存。"""
+        path = rest.split("?", 1)[0]
+        target = route["target"]
+        self._serve_play(handler, target, rest, cache_key(target, path), None, head_only)
+
+    # ---- 媒体库反向代理模块：播放流缓存
+    def serve_proxy_play(self, handler: "GatewayHandler", proxy: dict, rest: str, head_only: bool):
+        """媒体库反代：把媒体库播放流解析为底层 STRM 地址后复用 STRM 路由缓存。"""
+        path = rest.split("?", 1)[0]
+        target = proxy["target"]
+        upstream_rest = rest
+        key_path = path
+        track_path: str | None = None
+        item = media_proxy.stream_item(path)
+        if item is not None:
+            # 把 /emby/Videos/{id}/stream 解析为底层 STRM 播放地址，复用同一套缓存 key / 预取逻辑；
+            # 解析失败则按媒体库自身路径降级缓存。
+            self.remember_proxy_auth(target, handler)
+            resolved = self.resolve_proxy_stream(target, item, proxy)
+            if resolved:
+                target, upstream_rest, _fp = resolved
+                key_path = upstream_rest
+            else:
+                key_path = media_proxy.play_cache_path(path)
+                track_path = rest
+        key = cache_key(target, key_path)
+        self._serve_play(handler, target, upstream_rest, key, track_path, head_only)
+
+    def _serve_play(self, handler: "GatewayHandler", target: str, upstream_rest: str,
+                    key: str, track_path: str | None, head_only: bool):
+        """按缓存 key 命中本地缓存或回源透传（边播边缓存），供 STRM 路由与媒体库反代共用。"""
+        ent = None
+        with self.lock:
+            ent = self.cache.get(key)
+            if ent is not None:
+                ent.last_access = time.time()
+                ent.readers += 1
+        if ent is not None and os.path.exists(ent.data_path):
+            try:
+                self._serve_cached(handler, ent, head_only)
+            except (BrokenPipeError, ConnectionResetError) as e:
+                log.debug("缓存流中断 path=%s: %s", upstream_rest[-40:], e)
+            except OSError as e:
+                log.warning("缓存读取失败 path=%s: %s", upstream_rest[-40:], e)
+                try:
+                    if not handler._headers_sent:
+                        handler._send_json(502, {"error": f"缓存读取失败: {e}"})
+                except Exception:
+                    pass
+            finally:
+                with self.lock:
+                    ent.readers -= 1
+            return
+        if ent is not None:
+            with self.lock:
+                if self.cache.get(key) is ent:
+                    self.cache.pop(key, None)
+            try:
+                os.unlink(ent.meta_path)
+            except OSError:
+                pass
+        try:
+            self._stream_passthrough(handler, target, upstream_rest, head_only, track=not head_only,
+                                     cache_key_override=key, cache_path=track_path)
+        except (BrokenPipeError, ConnectionResetError) as e:
+            log.debug("play 透传中断 path=%s: %s", upstream_rest[-40:], e)
+        except Exception as e:  # noqa
+            log.warning("play 透传失败 path=%s: %s", upstream_rest[-60:], e)
+            try:
+                if not handler._headers_sent:
+                    handler._send_json(502, {"error": f"上游不可达: {e}", "target": target})
+            except Exception:
+                pass
+
+    def _stream_passthrough(self, handler: "GatewayHandler", target: str, path_with_query: str,
+                            head_only: bool, track: bool = True,
+                            cache_key_override: str | None = None, cache_path: str | None = None):
+        client = client_addr(handler)
+        ua = handler.headers.get("User-Agent", UA_DEFAULT)
+        req_headers = {"User-Agent": ua}
+        rng = handler.headers.get("Range")
+        if rng:
+            req_headers["Range"] = rng
+        conn = None
+        sid = 0
+        key = ""
+        ent = None
+        fd = -1
+        try:
+            conn, resp = open_upstream(target, "HEAD" if head_only else "GET", path_with_query, req_headers, READ_TIMEOUT)
+            if resp is None:
+                raise RuntimeError("upstream unavailable")
+            status = resp.status
+            cr = resp.getheader("Content-Range")
+            total = 0
+            start = 0
+            end = -1
+            if status == 206 and cr:
+                m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)", cr)
+                if m:
+                    start, end, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            elif status == 200:
+                cl = resp.getheader("Content-Length")
+                if cl and cl.isdigit():
+                    total = int(cl)
+                    end = total - 1
+            hdrs = {k: resp.getheader(k) for k in KEEP_UPSTREAM_HEADERS}
+            handler.send_response(status)
+            for k, v in resp.getheaders():
+                if k.lower() in PLAY_SKIP:
+                    continue
+                handler.send_header(k, v)
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler._headers_sent = True
+            if head_only:
+                return
+            raw_path = path_with_query.split("?", 1)[0]
+            key = cache_key_override or cache_key(target, raw_path)
+            track_path = cache_path if cache_path is not None else raw_path
+            if track and total > 0 and end >= start:
+                sid = self._stream_begin(key, target, track_path, total, start, end - start + 1, client, detect_player(ua))
+                if sid:
+                    ent = self._ensure_playing(key, target, track_path, total, hdrs, start)
+                    if ent is not None:
+                        try:
+                            fd = os.open(ent.data_path, os.O_RDWR)
+                        except OSError as e:
+                            log.warning("播放缓存文件无法写入 %s: %s", ent.rel_path, e)
+                            fd = -1
+            sent = 0
+            last_ts = 0.0
+            last_bytes = 0
+            while True:
+                block = resp_read(resp, STREAM_BLOCK)
+                if not block:
+                    break
+                handler.wfile.write(block)
+                if fd >= 0 and ent is not None:
+                    off = start + sent
+                    try:
+                        done = 0
+                        while done < len(block):
+                            done += os.pwrite(fd, block[done:], off + done)
+                        ent.mark_written(off, len(block))
+                        ent.last_access = time.time()
+                    except OSError as e:
+                        log.warning("播放缓存写入失败 %s: %s", ent.rel_path, e)
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        fd = -1
+                sent += len(block)
+                if sid:
+                    now = time.time()
+                    if now - last_ts >= 0.25 or sent - last_bytes >= 262144:
+                        last_ts = now
+                        last_bytes = sent
+                        self._stream_update(key, sid, sent)
+            if sid:
+                self._stream_update(key, sid, sent)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if sid:
+                self._stream_end(key, sid)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _serve_cached(self, handler: "GatewayHandler", ent: CacheEntry, head_only: bool):
+        total = ent.total
+        r = parse_range_header(handler.headers.get("Range"), total)
+        if r is None:
+            handler.close_connection = True
+            handler.send_response(416)
+            handler.send_header("Content-Range", f"bytes */{total}")
+            handler.send_header("Content-Length", "0")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler._headers_sent = True
+            return
+        start, end = r
+        partial = not (start == 0 and end == total - 1)
+        client = client_addr(handler)
+        player = detect_player(handler.headers.get("User-Agent", ""))
+        handler.send_response(206 if partial else 200)
+        ctype = ent.headers.get("Content-Type") or "application/octet-stream"
+        handler.send_header("Content-Type", ctype)
+        for k in ("Content-Disposition", "ETag", "Last-Modified"):
+            v = ent.headers.get(k)
+            if v:
+                handler.send_header(k, v)
+        handler.send_header("Accept-Ranges", "bytes")
+        handler.send_header("Content-Length", str(end - start + 1))
+        if partial:
+            handler.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        xcache = "PLAY" if ent.kind == "playing" else ("HIT" if ent.status == "complete" else "PARTIAL")
+        handler.send_header("X-Cache", xcache)
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler._headers_sent = True
+        if head_only:
+            return
+        sid = self._stream_begin(ent.key, ent.target, ent.path, total, start, end - start + 1, client, player)
+        if sid:
+            ent2 = self._ensure_playing(ent.key, ent.target, ent.path, total, ent.headers, start)
+            if ent2 is not None:
+                ent = ent2
+        try:
+            fd = os.open(ent.data_path, os.O_RDWR)
+            writable = True
+        except OSError:
+            fd = os.open(ent.data_path, os.O_RDONLY)
+            writable = False
+        pos = start
+        local_bytes = 0
+        up_bytes = 0
+        written = 0
+        last_ts = time.time()
+        last_bytes = 0
+        ua = handler.headers.get("User-Agent", UA_DEFAULT)
+
+        def tee(at: int, block: bytes):
+            nonlocal writable
+            if not writable:
+                return
+            try:
+                done = 0
+                while done < len(block):
+                    done += os.pwrite(fd, block[done:], at + done)
+                ent.mark_written(at, len(block))
+            except OSError as e:
+                writable = False
+                log.warning("播放缓存写入失败 %s: %s", ent.rel_path, e)
+
+        try:
+            while pos <= end:
+                cid = pos // ent.chunk_size
+                cend = min(end, (cid + 1) * ent.chunk_size - 1)
+                if cid < len(ent.ready) and ent.ready[cid]:
+                    off = pos
+                    while off <= cend:
+                        block = os.pread(fd, min(STREAM_BLOCK, cend - off + 1), off)
+                        if not block:
+                            raise OSError("short local read")
+                        handler.wfile.write(block)
+                        off += len(block)
+                        written += len(block)
+                        local_bytes += len(block)
+                        now = time.time()
+                        if now - last_ts >= 0.25 or written - last_bytes >= 262144:
+                            last_ts = now
+                            last_bytes = written
+                            ent.last_access = now
+                            ent.last_stream_ts = now
+                            self._stream_update(ent.key, sid, written)
+                    pos = cend + 1
+                else:
+                    conn = None
+                    try:
+                        conn, resp = open_upstream(
+                            ent.target, "GET", ent.path,
+                            {"Range": f"bytes={pos}-{cend}", "User-Agent": ua},
+                            READ_TIMEOUT,
+                        )
+                        if resp is None or resp.status not in (200, 206):
+                            raise RuntimeError(f"upstream HTTP {resp.status if resp else 'none'} for missing chunk")
+                        got = 0
+                        want = cend - pos + 1
+                        while got < want:
+                            block = resp_read(resp, min(STREAM_BLOCK, want - got))
+                            if not block:
+                                break
+                            handler.wfile.write(block)
+                            tee(pos + got, block)
+                            got += len(block)
+                            written += len(block)
+                            up_bytes += len(block)
+                            now = time.time()
+                            if now - last_ts >= 0.25 or written - last_bytes >= 262144:
+                                last_ts = now
+                                last_bytes = written
+                                ent.last_access = now
+                                ent.last_stream_ts = now
+                                self._stream_update(ent.key, sid, written)
+                        if got != want:
+                            raise RuntimeError(f"upstream short read {got}/{want}")
+                    finally:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                    pos = cend + 1
+        finally:
+            os.close(fd)
+            if sid:
+                self._stream_update(ent.key, sid, written)
+                self._stream_end(ent.key, sid)
+        log.info("SERVE total=%.1fMB range=%d-%d local=%.1fMB upstream=%.1fMB xcache=%s rel=%s",
+                 total / 1048576, start, end, local_bytes / 1048576, up_bytes / 1048576,
+                 xcache, ent.rel_path)
+
+    # ---- cache management
+    def _remove_entry_files(self, ent: CacheEntry):
+        """删除缓存视频文件与元数据，并清理缓存目录下因此变空的父目录。"""
+        root = self.dir
+        for fp in (ent.data_path, ent.meta_path):
+            try:
+                os.unlink(fp)
+            except OSError:
+                pass
+        parent = os.path.dirname(ent.data_path)
+        root_norm = os.path.normpath(root)
+        while parent and os.path.normpath(parent) != root_norm and parent.startswith(root_norm + os.sep):
+            try:
+                os.rmdir(parent)
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+
+    def _drop_entry(self, key: str, ent: CacheEntry, reason: str = ""):
+        with self.lock:
+            if self.cache.get(key) is ent:
+                self.cache.pop(key, None)
+        ent.stop.set()
+        self._remove_entry_files(ent)
+        if reason:
+            log.info("%s rel=%s", reason, ent.rel_path)
+
+    def clear_cache(self) -> dict:
+        with self.dir_lock:
+            directory = self.dir
+            with self.lock:
+                for e in self.cache.values():
+                    e.stop.set()
+                self.cache.clear()
+                self.backoff.clear()
+                self.triggered.clear()
+                self.play.clear()
+            removed = 0
+            if os.path.isdir(directory):
+                for dp, dns, fns in os.walk(directory, topdown=False):
+                    for fn in fns:
+                        try:
+                            os.unlink(os.path.join(dp, fn))
+                            removed += 1
+                        except OSError:
+                            pass
+                    for dn in dns:
+                        try:
+                            os.rmdir(os.path.join(dp, dn))
+                        except OSError:
+                            pass
+        log.info("缓存已清空 dir=%s files=%d", directory, removed)
+        return {"removed_files": removed, "dir": directory}
+
+    def refresh_index(self) -> dict:
+        idx = self.index
+        idx.refresh()
+        with idx.lock:
+            return {"entries": len(idx.url_to_strm), "root": idx.root}
+
+    def _cleanup_loop(self):
+        while True:
+            time.sleep(3)
+            try:
+                self._cleanup_once()
+            except Exception as e:  # noqa
+                log.warning("清理任务出错: %s", e)
+
+    def _cleanup_once(self):
+        c = self.hub.cfg["cache"]
+        now = time.time()
+        max_bytes = int(c["max_size_gb"] * 1024 ** 3)
+        fires: list[tuple[str, str, str, float, str]] = []
+        with self.dir_lock:
+            to_remove: list[tuple[str, CacheEntry, str]] = []
+            with self.lock:
+                active_keys = {
+                    key for key, st in self.play.items()
+                    if any(s.get("active") for s in st.get("streams", {}).values())
+                }
+                # 播放流全部断开且超过宽限期的正在播放状态
+                for key, st in list(self.play.items()):
+                    if key in active_keys:
+                        st["ended_ts"] = 0.0
+                        continue
+                    ref_ts = st.get("ended_ts") or st.get("last_active_ts") or st.get("last_ts") or 0.0
+                    if now - ref_ts > PLAY_STOP_GRACE:
+                        self.play.pop(key, None)
+                        self.triggered.discard(key)
+                        self.reports.pop(key, None)
+                # 按播放时钟推进进度（即使播放器缓冲期间没有新请求也保持实时）
+                for key, st in self.play.items():
+                    total = float(st.get("total", 0) or 0)
+                    if total <= 0:
+                        continue
+                    pos = self._clock_position(key, st, now)
+                    st["position"] = pos
+                    st["ratio"] = round(pos / total, 4)
+                    fuel = self._check_trigger_locked(key, st)
+                    if fuel:
+                        fires.append(fuel)
+                # 播放缓存不再自动删除：播放中定期保存元数据，停止播放后转为长期缓存保留，
+                # 只有缓存总大小超过上限（LRU 淘汰）或用户手动清空时才删除文件。
+                for key, ent in list(self.cache.items()):
+                    if ent.kind != "playing":
+                        continue
+                    if key in active_keys or ent.readers > 0:
+                        if now - ent.last_meta_save >= 10.0:
+                            ent.last_meta_save = now
+                            ent.save_meta(ent.total > 0 and ent.bytes_done >= ent.total)
+                        continue
+                    ent.kind = "prefetch"
+                    pct = ent.bytes_done * 100 / ent.total if ent.total > 0 else 0
+                    if ent.total > 0 and ent.bytes_done >= ent.total:
+                        ent.status = "complete"
+                        ent.save_meta(True)
+                    else:
+                        # 正在播放项目不进入预缓存列表；播放结束后仅保留为普通缓存（不计入列表）
+                        ent.status = "ready"
+                        ent.save_meta(False)
+                    log.info("PLAY 停止播放，已缓存 %.1f%% 保留: %s", pct, ent.rel_path)
+                # 仅当缓存总大小超过上限时按 LRU 淘汰最早访问的条目
+                remaining = list(self.cache.items())
+                total_size = sum(entry_disk_bytes(e) for _k, e in remaining)
+                if total_size > max_bytes:
+                    candidates = sorted(
+                        (
+                            (e.last_access, k, e) for k, e in remaining
+                            if e.status != "prefetching"
+                            and not (e.kind == "playing" and (e.readers > 0 or k in active_keys))
+                        ),
+                        key=lambda t: t[0],
+                    )
+                    for _la, k, e in candidates:
+                        if total_size <= max_bytes:
+                            break
+                        disk = entry_disk_bytes(e)
+                        self.cache.pop(k, None)
+                        to_remove.append((k, e, "CACHE 超出容量，淘汰最早访问条目"))
+                        total_size -= disk
+                for k in list(self.backoff.keys()):
+                    if self.backoff[k] + 3600 < now:
+                        self.backoff.pop(k, None)
+            for _key, ent, reason in to_remove:
+                ent.stop.set()
+                self._remove_entry_files(ent)
+                log.info("%s rel=%s", reason, ent.rel_path)
+        for key, target, path, ratio, client in fires:
+            self._trigger_next(key, target, path, ratio, client)
+
+    def status_snapshot(self) -> dict:
+        c = self.hub.cfg["cache"]
+        now = time.time()
+        to_probe = []
+        with self.lock:
+            entries = []
+            used = 0
+            active = 0
+            for key, e in self.cache.items():
+                used += entry_disk_bytes(e)
+                if e.kind == "prefetch" and e.status == "prefetching":
+                    active += 1
+                dur = self.durations.get(key, 0.0)
+                if dur <= 0:
+                    to_probe.append((key, e.target, e.path, e.total))
+                # 正在播放的项目不列入预缓存列表；预取达到阈值/已完成的也移出列表
+                if e.kind == "playing" or (e.kind == "prefetch" and e.status in ("ready", "complete")):
+                    continue
+                entries.append({
+                    "key": key,
+                    "kind": e.kind,
+                    "name": e.rel_path[:120],
+                    "rel_path": e.rel_path,
+                    "path_tail": unquote(e.path)[-90:],
+                    "status": e.status,
+                    "total_mb": round(e.total / 1048576, 1),
+                    "ready_pct": round(e.bytes_done * 100 / e.total, 1) if e.total else 0,
+                    "duration": round(dur, 1),
+                    "cached_sec": round(dur * e.bytes_done / e.total, 1) if dur > 0 and e.total else 0.0,
+                    "reason": e.trigger_reason,
+                    "readers": e.readers,
+                    "created": e.created,
+                    "last_access": e.last_access,
+                })
+            entries.sort(key=lambda x: x["last_access"], reverse=True)
+            play = []
+            for key, st in self.play.items():
+                active_now = any(s.get("active") for s in st.get("streams", {}).values())
+                # 换段/缓冲的短暂空档内保持显示，避免进度条闪烁或消失
+                if not active_now and now - float(st.get("last_ts", 0) or 0) > PLAY_SHOW_GRACE:
+                    continue
+                total = st.get("total", 0) or 0
+                ent = self.cache.get(key)
+                dur = self.durations.get(key, 0.0)
+                if dur <= 0 and total > 0:
+                    to_probe.append((key, st.get("target", ""), st.get("path", ""), total))
+                pos = self._clock_position(key, st, now)
+                if pos < 0:
+                    pos = 0.0
+                if total > 0 and pos > total:
+                    pos = float(total)
+                pos_pct = round(pos * 100 / total, 1) if total else 0
+                play.append({
+                    "key": key,
+                    "name": (ent.rel_path if ent else os.path.basename(unquote(st.get("path", ""))))[:120],
+                    "rel_path": ent.rel_path if ent else "",
+                    "path_tail": unquote(st.get("path", ""))[-90:],
+                    "total_gb": round(total / 1073741824, 2),
+                    "client": st.get("client", "-"),
+                    "player": st.get("player", "") or "",
+                    "pct": pos_pct,
+                    "pos_sec": round(dur * pos / total, 1) if dur > 0 and total else 0.0,
+                    "dur_sec": round(dur, 1) if dur > 0 else 0.0,
+                    "cache_pct": round(ent.bytes_done * 100 / ent.total, 1) if ent and ent.total else 0,
+                    "triggered": bool(st.get("triggered")),
+                    "last_ts": st.get("last_ts", now),
+                })
+            play.sort(key=lambda x: x["last_ts"], reverse=True)
+            playing_count = sum(1 for e in self.cache.values() if e.kind == "playing")
+        for key, target, path, total in to_probe[:8]:
+            self.ensure_duration(target, path, total, key)
+        directory = self.dir
+        disk_free = disk_total = None
+        try:
+            du = shutil.disk_usage(directory)
+            disk_free, disk_total = du.free, du.total
+        except OSError:
+            pass
+        idx = self.index
+        with idx.lock:
+            strm_entries = len(idx.url_to_strm)
+            strm_refreshed = idx.last_refresh
+        return {
+            "dir": directory,
+            "enabled": c["enabled"],
+            "prefetch_next": c["prefetch_next"],
+            "used_bytes": used,
+            "max_bytes": int(c["max_size_gb"] * 1024 ** 3),
+            "disk_free": disk_free,
+            "disk_total": disk_total,
+            "active_prefetch": active,
+            "active_playing": playing_count,
+            "entries": entries[:40],
+            "entry_count": len(self.cache),
+            "play": play,
+            "strm_entries": strm_entries,
+            "strm_last_refresh": strm_refreshed,
+            "strm_exists": os.path.isdir(c["strm_root"]),
+        }
+
+
+# --------------------------------------------------------------------------- HTTP helpers
+def rewrite_html(raw: bytes, prefix: str) -> bytes:
+    try:
+        s = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        s = raw.decode("utf-8", "replace")
+
+    def repl(m):
+        attr, quote, url = m.group(1), m.group(2), m.group(3)
+        if url == prefix or url.startswith(prefix + "/"):
+            return m.group(0)
+        return f"{attr}={quote}{prefix}{url}{quote}"
+
+    s = re.sub(r"(?i)\b(href|src|action)=([\"'])(/[^\"']*)\2", repl, s)
+    return s.encode("utf-8")
+
+
+def stream_http(handler, route: dict, upstream_path: str, prefix: str):
+    """Generic reverse proxy for one request (streaming, Range/redirect/WebSocket)."""
+    target = route["target"]
+    if (handler.headers.get("Upgrade") or "").lower() == "websocket":
+        return proxy_websocket(handler, target, upstream_path)
+    rewrite = prefix not in ("", "/")
+    scheme, host, port = parse_target(target)
+    conn = _connect(scheme, host, port, PROXY_TIMEOUT)
+    try:
+        conn.putrequest(handler.command, upstream_path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", _host_header(scheme, host, port))
+        for k, v in handler.headers.items():
+            lk = k.lower()
+            if lk in REQ_SKIP:
+                continue
+            if rewrite and lk == "accept-encoding":
+                continue
+            conn.putheader(k, v)
+        if rewrite:
+            conn.putheader("Accept-Encoding", "identity")
+        cl = handler.headers.get("Content-Length")
+        pre_body = getattr(handler, "_pre_body", None)
+        handler._pre_body = None
+        body_len = len(pre_body) if pre_body is not None else (int(cl) if (cl and cl.isdigit()) else 0)
+        has_body = body_len > 0 or handler.command in ("POST", "PUT", "PATCH")
+        if has_body:
+            conn.putheader("Content-Length", str(body_len))
+        conn.endheaders()
+        if pre_body is not None:
+            if pre_body:
+                conn.send(pre_body)
+        else:
+            rem = body_len
+            while rem > 0:
+                chunk = handler.rfile.read(min(65536, rem))
+                if not chunk:
+                    break
+                conn.send(chunk)
+                rem -= len(chunk)
+        resp = conn.getresponse()
+        status = resp.status
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        rewrite_html_body = rewrite and "text/html" in ctype and handler.command != "HEAD"
+
+        out_headers = []
+        for k, v in resp.getheaders():
+            lk = k.lower()
+            if lk in RESP_SKIP:
+                continue
+            if rewrite and lk == "location" and v.startswith("/") and not v.startswith("//"):
+                if not (v == prefix or v.startswith(prefix + "/")):
+                    v = prefix + v
+            out_headers.append((k, v))
+        content_length = resp.getheader("Content-Length")
+
+        if rewrite_html_body:
+            body = resp.read(8 * 1024 * 1024 + 1)
+            if len(body) > 8 * 1024 * 1024:
+                raise RuntimeError("HTML 响应过大")
+            body = rewrite_html(body, prefix)
+            handler.send_response(status)
+            for k, v in out_headers:
+                handler.send_header(k, v)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler._headers_sent = True
+            handler.wfile.write(body)
+            return
+
+        handler.send_response(status)
+        for k, v in out_headers:
+            handler.send_header(k, v)
+        if content_length is not None:
+            handler.send_header("Content-Length", content_length)
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler._headers_sent = True
+        if handler.command == "HEAD":
+            return
+        while True:
+            block = resp.read(65536)
+            if not block:
+                break
+            handler.wfile.write(block)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def proxy_websocket(handler, target: str, upstream_path: str):
+    scheme, host, port = parse_target(target)
+    try:
+        up = socket.create_connection((host, port), timeout=15)
+    except OSError as e:
+        if not handler._headers_sent:
+            handler._send_json(502, {"error": f"上游不可达: {e}", "target": target})
+        return
+    try:
+        if scheme == "https":
+            up = ssl._create_unverified_context().wrap_socket(up, server_hostname=host)
+        lines = [f"{handler.command} {upstream_path} HTTP/1.1"]
+        for k, v in handler.headers.items():
+            if k.lower() == "host":
+                continue
+            lines.append(f"{k}: {v}")
+        lines.append(f"Host: {_host_header(scheme, host, port)}")
+        up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace"))
+        client_sock = handler.connection
+        client_sock.setblocking(False)
+        up.setblocking(False)
+        handler.close_connection = True
+        last = time.time()
+        while True:
+            now = time.time()
+            if now - last > 300:
+                break
+            try:
+                r, _, _ = select.select([client_sock, up], [], [], 1.0)
+            except (OSError, ValueError):
+                break
+            if not r:
+                continue
+            for s in r:
+                try:
+                    data = s.recv(65536)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                last = time.time()
+                other = up if s is client_sock else client_sock
+                try:
+                    other.setblocking(True)
+                    other.sendall(data)
+                    other.setblocking(False)
+                except OSError:
+                    return
+    finally:
+        try:
+            up.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- servers
+class GatewayServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, handler, hub: "Hub"):
+        self.hub = hub
+        super().__init__(addr, handler)
+
+
+class AdminServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, handler, hub: "Hub"):
+        self.hub = hub
+        super().__init__(addr, handler)
+
+
+class GatewayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = f"StrmCache/{APP_VERSION}"
+    disable_nagle_algorithm = True
+    _headers_sent = False
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _send_json(self, code: int, obj):
+        if self._headers_sent:
+            return
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self._headers_sent = True
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
+
+    def _redirect(self, location: str):
+        self.close_connection = True
+        self.send_response(301)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self._headers_sent = True
+
+    def _dispatch(self):
+        self._headers_sent = False
+        self._pre_body = None
+        self.close_connection = True
+        hub: Hub = self.server.hub
+        port = self.server.server_port
+        routes = hub.port_routes.get(port) or []
+        raw = self.path
+        if not raw.startswith("/"):
+            raw = "/" + raw
+        path, sep, query = raw.partition("?")
+        qs = (sep + query) if sep else ""
+        route = None
+        rest = None
+        for r in routes:
+            pfx = r["prefix"]
+            if pfx == "/":
+                route = r
+                rest = path + qs
+                break
+            if path == pfx:
+                self._redirect(pfx + "/" + qs)
+                return
+            if path.startswith(pfx + "/"):
+                route = r
+                rest = path[len(pfx):] + qs
+                break
+        if route is None:
+            self._send_json(404, {"error": "no route", "port": port, "hint": "该端口上没有匹配的路由或媒体库反代，请在管理界面检查"})
+            return
+
+        cache = hub.cfg["cache"]
+        rest_path = rest.split("?", 1)[0]
+        module = route.get("module", "route")
+
+        if module == "proxy":
+            # ---- 媒体库反向代理模块（Emby / Jellyfin / 飞牛影视）
+            if route.get("cache_play") and (
+                rest_path.startswith("/emby/")
+                or rest_path.startswith("/Videos/")
+                or media_proxy.stream_item(rest_path) is not None
+                or self.headers.get("X-Emby-Authorization")
+                or self.headers.get("X-Emby-Token")
+            ):
+                hub.engine.remember_proxy_auth(route["target"], self)
+            # 客户端上报的真实播放进度：先记录下来，再原样转发给上游
+            if route.get("cache_play") and self.command in ("POST", "PUT") and media_proxy.is_progress_path(rest_path):
+                try:
+                    cl = self.headers.get("Content-Length")
+                    n = int(cl) if (cl and cl.isdigit()) else 0
+                    body = self.rfile.read(min(n, 1024 * 1024)) if n > 0 else b""
+                    self._pre_body = body
+                    hub.engine.proxy_progress(route["target"], rest_path, body, route)
+                except Exception as e:  # noqa
+                    log.debug("记录媒体库进度上报失败: %s", e)
+            # 媒体库播放流：解析为底层 STRM 地址后进入播放缓存与下一集预取
+            if (route.get("cache_play") and cache["enabled"]
+                    and self.command in ("GET", "HEAD")
+                    and media_proxy.stream_item(rest_path) is not None):
+                hub.engine.serve_proxy_play(self, route, rest, self.command == "HEAD")
+                return
+        else:
+            # ---- STRM 路由转发模块：仅播放路径前缀下的请求进入播放缓存
+            if (route.get("cache_play") and cache["enabled"]
+                    and self.command in ("GET", "HEAD")
+                    and rest_path.startswith(cache["play_prefix"])):
+                hub.engine.serve_play(self, route, rest, self.command == "HEAD")
+                return
+        try:
+            stream_http(self, route, rest, route["prefix"])
+        except (BrokenPipeError, ConnectionResetError) as e:
+            log.debug("转发中断 port=%s path=%s: %s", port, path[:60], e)
+        except Exception as e:  # noqa
+            log.warning("转发失败 port=%s prefix=%s target=%s: %s", port, route["prefix"], route["target"], e)
+            try:
+                self._send_json(502, {"error": f"上游不可达: {e}", "target": route["target"]})
+            except Exception:
+                pass
+
+
+for _m in ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+    setattr(GatewayHandler, "do_" + _m, GatewayHandler._dispatch)
+
+
+class AdminHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = f"StrmCache-Admin/{APP_VERSION}"
+
+    def log_message(self, fmt, *args):
+        return
+
+    # ---- helpers
+    def _send(self, code: int, data: bytes, ctype: str, extra: dict | None = None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(data)
+            except Exception:
+                pass
+
+    def _json(self, code: int, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _body(self, limit: int = 2 * 1024 * 1024) -> bytes:
+        cl = self.headers.get("Content-Length")
+        n = int(cl) if (cl and cl.isdigit()) else 0
+        if n > limit:
+            raise ValueError("请求体过大")
+        return self.rfile.read(n) if n > 0 else b""
+
+    # ---- GET
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        hub: Hub = self.server.hub
+        hit = WEB_FILES.get(path)
+        if hit:
+            fn, ctype = hit
+            try:
+                with open(os.path.join(WEB_DIR, fn), "rb") as f:
+                    data = f.read()
+            except OSError:
+                msg = f"管理界面文件缺失: web/{fn}".encode("utf-8")
+                self._send(200, msg, "text/plain; charset=utf-8")
+                return
+            self._send(200, data, ctype)
+            return
+        if path == "/favicon.ico":
+            self._send(204, b"", "image/x-icon")
+            return
+        if path == "/api/config":
+            self._json(200, {
+                "config": public_config(hub.cfg),
+                "admin_port": ADMIN_PORT,
+                "version": APP_VERSION,
+                "allowed_cache_roots": ALLOWED_CACHE_ROOTS,
+            })
+            return
+        if path == "/api/overview":
+            self._json(200, hub.overview())
+            return
+        if path == "/api/browse":
+            qs = parse_qs(urlsplit(self.path).query)
+            raw_path = (qs.get("path") or [""])[0]
+            self._json(200, browse_dirs(raw_path, hub.cfg["cache"]["strm_root"]))
+            return
+        self._json(404, {"error": "not found"})
+
+    # ---- PUT
+    def do_PUT(self):
+        path = urlsplit(self.path).path
+        if path != "/api/config":
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            raw = json.loads(self._body().decode("utf-8"))
+        except Exception:
+            self._json(400, {"error": "请求体不是合法 JSON"})
+            return
+        if isinstance(raw, dict) and "config" in raw:
+            raw = raw["config"]
+        try:
+            new_cfg = self.server.hub.update_config(raw)
+        except ConfigError as e:
+            self._json(400, {"error": str(e)})
+            return
+        except OSError as e:
+            self._json(500, {"error": f"写入配置失败: {e}"})
+            return
+        self._json(200, {"ok": True, "config": public_config(new_cfg)})
+
+    # ---- POST
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        if path != "/api/action":
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            body = json.loads(self._body().decode("utf-8"))
+        except Exception:
+            self._json(400, {"error": "请求体不是合法 JSON"})
+            return
+        action = str((body or {}).get("action") or "")
+        hub: Hub = self.server.hub
+        try:
+            if action == "clear_cache":
+                res = hub.engine.clear_cache()
+            elif action == "refresh_index":
+                res = hub.engine.refresh_index()
+            elif action == "test_target":
+                res = hub.test_target(str((body or {}).get("target") or ""))
+            else:
+                self._json(400, {"error": f"未知操作: {action}"})
+                return
+        except ConfigError as e:
+            self._json(400, {"error": str(e)})
+            return
+        self._json(200, {"ok": True, "result": res})
+
+
+# --------------------------------------------------------------------------- hub
+class Hub:
+    def __init__(self, ring: LogRing):
+        self.lock = threading.RLock()
+        self.routes_lock = threading.RLock()
+        self.log_ring = ring
+        self.cfg: dict = {}
+        self.port_routes: dict[int, list[dict]] = {}
+        self.listeners: dict[int, dict] = {}
+        self.admin_server: AdminServer | None = None
+        self.engine: Engine | None = None
+
+    # ---- config persistence
+    def _load_config(self) -> dict:
+        if os.path.exists(CONFIG_PATH):
+            legacy = False
+            try:
+                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                legacy = isinstance(raw, dict) and "proxies" not in raw
+                cfg = normalize_config(raw, None)
+                if legacy:
+                    # 旧配置结构（只有 routes）补全为 routes + proxies 并写回
+                    self._write_config(cfg)
+                    if cfg.get("proxies"):
+                        log.info("已将旧配置中的 %d 个媒体库反向代理拆分到 proxies", len(cfg["proxies"]))
+                return cfg
+            except Exception as e:  # noqa
+                bad = f"{CONFIG_PATH}.bad-{int(time.time())}"
+                try:
+                    os.replace(CONFIG_PATH, bad)
+                except OSError:
+                    bad = "(重命名失败)"
+                log.warning("配置文件无效 (%s)，已备份到 %s，使用默认配置", e, bad)
+        cfg = normalize_config(default_config(), None)
+        self._write_config(cfg)
+        return cfg
+
+    def _write_config(self, cfg: dict):
+        d = os.path.dirname(CONFIG_PATH) or "."
+        os.makedirs(d, exist_ok=True)
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(storage_config(cfg), f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, CONFIG_PATH)
+
+    def _port_available(self, port: int) -> bool:
+        info = self.listeners.get(port)
+        if info and info.get("server") is not None:
+            return True  # 已被本进程当前路由监听，沿用即可
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+        finally:
+            s.close()
+
+    def update_config(self, raw) -> dict:
+        with self.lock:
+            new = normalize_config(raw, self.cfg)
+            for r in new["routes"] + new["proxies"]:
+                if not self._port_available(r["listen"]):
+                    raise ConfigError(f"监听端口 {r['listen']} 已被占用，请更换端口")
+            self._write_config(new)
+            old = self.cfg
+            self.cfg = new
+        log.info("配置已更新: %d 条路由, %d 个媒体库反代, 缓存=%s 目录=%s",
+                 len(new["routes"]), len(new["proxies"]), new["cache"]["enabled"], new["cache"]["dir"])
+        self._apply_listeners(new)
+        self.engine.reconfigure(old, new)
+        return new
+
+    # ---- listeners
+    def start(self):
+        self.cfg = self._load_config()
+        self.engine = Engine(self)
+        self.engine.start()
+        self._apply_listeners(self.cfg)
+        try:
+            self.admin_server = AdminServer(("0.0.0.0", ADMIN_PORT), AdminHandler, self)
+            threading.Thread(
+                target=self.admin_server.serve_forever, kwargs={"poll_interval": 0.2}, name="admin", daemon=True
+            ).start()
+            log.info("管理界面已启动: http://0.0.0.0:%d", ADMIN_PORT)
+        except OSError as e:
+            log.error("管理端口 %d 监听失败: %s", ADMIN_PORT, e)
+
+    def _apply_listeners(self, cfg: dict):
+        desired: dict[int, list[dict]] = {}
+        for r in cfg["routes"]:
+            if r["enabled"]:
+                desired.setdefault(r["listen"], []).append(dict(r, module="route"))
+        for p in cfg["proxies"]:
+            if p["enabled"]:
+                desired.setdefault(p["listen"], []).append(dict(p, module="proxy"))
+        for port in desired:
+            desired[port].sort(key=lambda r: len(r["prefix"]), reverse=True)
+        with self.routes_lock:
+            self.port_routes = desired
+            remove = [p for p in self.listeners if p not in desired]
+            add = [p for p in desired if p not in self.listeners]
+            for p in remove:
+                info = self.listeners.pop(p)
+                self._close_listener(p, info)
+                log.info("监听已停止 port=%d", p)
+        for p in add:
+            self._start_listener(p)
+
+    def _start_listener(self, port: int):
+        try:
+            srv = GatewayServer(("0.0.0.0", port), GatewayHandler, self)
+        except OSError as e:
+            self.listeners[port] = {"server": None, "thread": None, "error": str(e)}
+            log.error("监听端口 %d 启动失败: %s", port, e)
+            return
+        t = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.2}, name=f"gw-{port}", daemon=True
+        )
+        t.start()
+        self.listeners[port] = {"server": srv, "thread": t, "error": ""}
+        names = [
+            ("反代:" if r.get("module") == "proxy" else "路由:") + r["name"]
+            for r in self.port_routes.get(port, [])
+        ]
+        log.info("监听已启动 port=%d entries=%s", port, names)
+
+    def _close_listener(self, port: int, info: dict):
+        srv = info.get("server")
+        t = info.get("thread")
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception as e:  # noqa
+                log.warning("关闭监听 port=%d 出错: %s", port, e)
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=2)
+
+    # ---- operations
+    def test_target(self, target: str) -> dict:
+        target = normalize_target(target)
+        scheme, host, port = parse_target(target)
+        t0 = time.time()
+        conn = None
+        try:
+            conn = _connect(scheme, host, port, 6.0)
+            conn.request("GET", "/", headers={"Host": _host_header(scheme, host, port), "User-Agent": UA_DEFAULT})
+            resp = conn.getresponse()
+            try:
+                resp.read(2048)
+            except Exception:
+                pass
+            return {"ok": True, "status": resp.status, "ms": round((time.time() - t0) * 1000, 1), "target": target}
+        except Exception as e:  # noqa
+            return {"ok": False, "error": str(e), "ms": round((time.time() - t0) * 1000, 1), "target": target}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def overview(self) -> dict:
+        cfg = self.cfg
+
+        def entry_brief(r: dict, module: str | None = None) -> dict:
+            mod = module or r.get("module", "route")
+            item = {"name": r["name"], "prefix": r["prefix"], "target": r["target"], "module": mod}
+            if mod == "proxy":
+                item["kind"] = r.get("kind", "emby")
+            return item
+
+        with self.routes_lock:
+            port_routes = dict(self.port_routes)
+            listeners = []
+            for p in sorted(self.listeners.keys()):
+                info = self.listeners[p]
+                listeners.append({
+                    "port": p,
+                    "ok": info.get("error") == "",
+                    "error": info.get("error", ""),
+                    "routes": [entry_brief(r) for r in port_routes.get(p, [])],
+                })
+        managed = {l["port"] for l in listeners}
+        for key, module in (("routes", "route"), ("proxies", "proxy")):
+            for r in cfg.get(key, []):
+                if r["enabled"] and r["listen"] not in managed:
+                    listeners.append({"port": r["listen"], "ok": False, "error": "未监听",
+                                      "routes": [entry_brief(r, module)]})
+                    managed.add(r["listen"])
+        listeners.sort(key=lambda x: x["port"])
+        return {
+            "version": APP_VERSION,
+            "admin_port": ADMIN_PORT,
+            "hostname": socket.gethostname(),
+            "local_ips": get_local_ips(),
+            "now": time.time(),
+            "listeners": listeners,
+            "cache": self.engine.status_snapshot(),
+            "logs": self.log_ring.tail(80),
+        }
+
+
+# --------------------------------------------------------------------------- main
+def main():
+    ring = setup_logging()
+    hub = Hub(ring)
+    hub.start()
+
+    stop = threading.Event()
+
+    def _shutdown(signum, frame):
+        if stop.is_set():
+            return
+        stop.set()
+        log.info("收到信号 %s，正在退出", signum)
+        if hub.admin_server is not None:
+            threading.Thread(target=hub.admin_server.shutdown, daemon=True).start()
+        for p in list(hub.listeners.keys()):
+            info = hub.listeners.get(p) or {}
+            srv = info.get("server")
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+        time.sleep(0.3)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    while not stop.is_set():
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

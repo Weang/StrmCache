@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+config/
+cache/
+.env
+.workbuddy/
+.DS_Store

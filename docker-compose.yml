@@ -1,0 +1,23 @@
+services:
+  strmcache:
+    build: .
+    image: strmcache:latest
+    container_name: StrmCache
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      TZ: Asia/Shanghai
+      CONFIG_PATH: /app/config/config.json
+      WEB_DIR: /app/web
+      ADMIN_PORT: "5210"
+      STRM_ROOT: /strm
+      ALLOWED_CACHE_ROOTS: "${CACHE_ROOT:-/vol2}"
+    volumes:
+      - ./config:/app/config
+      - ${STRM_DIR:-/vol1/1000/Strm}:/strm:ro
+      - ${CACHE_ROOT:-/vol2}:${CACHE_ROOT:-/vol2}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

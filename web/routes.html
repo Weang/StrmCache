@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>StrmCache · STRM 路由转发</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="header-wrap">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">SC</div>
+      <div style="min-width:0">
+        <div class="title">StrmCache</div>
+        <div class="sub">网盘挂载缓存工具 · 转发网关 + 剧集预缓存 · v<span id="ver">-</span></div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="local-ip" class="pill" title="本机局域网 IP">本机 IP: -</span>
+      <span id="health-pill" class="pill">连接中</span>
+      <button id="btn-reload" class="btn ghost small" title="放弃未保存的修改，重新读取配置">重置</button>
+      <button id="btn-save" class="btn primary small">保存并应用<span class="dirty-dot"></span></button>
+    </div>
+  </header>
+  <nav class="tabs">
+    <a class="tab" href="/">首页</a>
+    <a class="tab active" href="/routes">路由转发</a>
+    <a class="tab" href="/proxy">媒体库反代</a>
+    <a class="tab" href="/cache">缓存与预取</a>
+  </nav>
+</div>
+
+<main>
+  <section class="card" id="routes-card" data-dirty>
+    <div class="card-head">
+      <h2>STRM 路由转发</h2>
+      <button class="btn small" id="btn-add-route">+ 添加路由</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="w-sw" style="text-align:center">启用</th>
+            <th>名称</th>
+            <th>监听端口</th>
+            <th>目标地址</th>
+            <th class="w-sw" style="text-align:center">播放缓存</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="routes-body"></tbody>
+      </table>
+    </div>
+    <p class="note">
+      本模块只负责 <b>STRM 路由转发</b>：每条路由填写监听端口与目标地址（协议 + IP + 端口），路径前缀固定为 <code>/</code>（整站转发），
+      用于转发 STRM 文件指向的网盘/直链服务（如 OpenList、LitePan 等）。
+      保存时会校验：端口需在 1024–65535 之间、不能与管理端口 <code>5210</code> 冲突、不能与其他路由或「媒体库反代」重复、且不能被其他程序占用。
+      勾选「播放缓存」后，命中 <code>播放路径前缀</code>（默认 <code>/api/strm/play/</code>）的请求会进入播放缓存与下一集预取。
+      Emby / Jellyfin / 飞牛影视 等媒体库请到 <a href="/proxy">「媒体库反代」</a> 中单独配置。
+    </p>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script src="/common.js"></script>
+<script>
+function routeRowHtml(r) {
+  return `<tr>
+    <td class="w-sw"><label class="switch"><input type="checkbox" data-f="enabled" ${r.enabled ? 'checked' : ''}><span></span></label></td>
+    <td><input class="cell-input" data-f="name" value="${esc(r.name)}" placeholder="名称"></td>
+    <td class="w-num"><input class="cell-input num" data-f="listen" type="number" min="1024" max="65535" value="${esc(r.listen)}" placeholder="5302"></td>
+    <td><input class="cell-input wide" data-f="target" value="${esc(r.target)}" placeholder="http://127.0.0.1:5244"></td>
+    <td class="w-sw"><label class="switch"><input type="checkbox" data-f="cache_play" ${r.cache_play ? 'checked' : ''}><span></span></label></td>
+    <td class="w-act"><div class="row-actions"><button class="btn tiny ghost" data-act="test">测试</button><button class="btn tiny danger" data-act="del">删除</button></div></td>
+  </tr>`;
+}
+function renderRoutes(routes) {
+  const body = $('#routes-body');
+  if (!routes.length) {
+    body.innerHTML = '<tr><td colspan="6" class="empty">还没有转发路由，点击右上角「添加路由」</td></tr>';
+    return;
+  }
+  body.innerHTML = routes.map(routeRowHtml).join('');
+}
+
+function collectRoutes() {
+  const used = new Set();
+  const proxyPorts = new Set(((CONFIG && CONFIG.proxies) || []).map(p => p.listen));
+  const routes = $$('#routes-body tr').map(tr => {
+    const get = f => tr.querySelector(`[data-f="${f}"]`);
+    if (!get('name')) return null;
+    const name = (get('name').value || '').trim();
+    const listenRaw = (get('listen').value || '').trim();
+    if (!name) throw new Error('路由名称不能为空');
+    if (!/^\d+$/.test(listenRaw)) throw new Error(`路由「${name}」监听端口需要填写整数`);
+    const listen = parseInt(listenRaw, 10);
+    if (listen < 1024 || listen > 65535) throw new Error(`路由「${name}」监听端口需在 1024–65535 之间`);
+    if (listen === META.admin_port) throw new Error(`路由「${name}」监听端口不能与管理端口 ${META.admin_port} 冲突`);
+    if (used.has(listen)) throw new Error(`监听端口 ${listen} 被多条路由重复使用`);
+    if (proxyPorts.has(listen)) throw new Error(`监听端口 ${listen} 已被媒体库反向代理占用`);
+    used.add(listen);
+    return {
+      name,
+      listen,
+      target: (get('target').value || '').trim(),
+      cache_play: get('cache_play').checked,
+      enabled: get('enabled').checked,
+    };
+  }).filter(Boolean);
+  return { routes };
+}
+
+async function testTarget(target) {
+  if (!target) { toast('请先填写目标地址', 'err'); return; }
+  try {
+    const d = await api('/api/action', { method: 'POST', body: { action: 'test_target', target } });
+    const r = d.result;
+    if (r.ok) toast(`目标可达：HTTP ${r.status} · ${r.ms} ms`, 'ok');
+    else toast(`目标不可达：${r.error || '连接失败'}`, 'err');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+document.addEventListener('click', (e) => {
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn) {
+    const tr = actBtn.closest('tr');
+    const act = actBtn.dataset.act;
+    if (act === 'del') {
+      tr.remove();
+      if (!$$('#routes-body tr [data-f="name"]').length) renderRoutes([]);
+      markDirty();
+    } else if (act === 'test') {
+      const target = tr.querySelector('[data-f="target"]').value.trim();
+      testTarget(target);
+    }
+    return;
+  }
+  if (e.target.closest('#btn-add-route')) {
+    const body = $('#routes-body');
+    if (!body.querySelector('[data-f="name"]')) body.innerHTML = '';
+    const usedPorts = $$('#routes-body [data-f="listen"]').map(el => parseInt(el.value, 10)).filter(Number.isFinite);
+    const proxyPorts = ((CONFIG && CONFIG.proxies) || []).map(p => p.listen);
+    let nextPort = 5302;
+    while (usedPorts.includes(nextPort) || proxyPorts.includes(nextPort) || nextPort === META.admin_port) nextPort++;
+    body.insertAdjacentHTML('beforeend', routeRowHtml({
+      name: '新服务', listen: nextPort, target: 'http://127.0.0.1:8080', cache_play: false, enabled: true,
+    }));
+    markDirty();
+    const last = body.lastElementChild;
+    const inp = last && last.querySelector('[data-f="name"]');
+    if (inp) { inp.focus(); inp.select(); }
+    return;
+  }
+});
+
+initPage({
+  onConfig: (cfg) => renderRoutes(cfg.routes || []),
+  collect: collectRoutes,
+  pollMs: 5000,
+});
+</script>
+</body>
+</html>

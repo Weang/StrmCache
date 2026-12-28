@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>StrmCache · 首页</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="header-wrap">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">SC</div>
+      <div style="min-width:0">
+        <div class="title">StrmCache</div>
+        <div class="sub">网盘挂载缓存工具 · 转发网关 + 剧集预缓存 · v<span id="ver">-</span></div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="local-ip" class="pill" title="本机局域网 IP">本机 IP: -</span>
+      <span id="health-pill" class="pill">连接中</span>
+    </div>
+  </header>
+  <nav class="tabs">
+    <a class="tab active" href="/">首页</a>
+    <a class="tab" href="/routes">路由转发</a>
+    <a class="tab" href="/proxy">媒体库反代</a>
+    <a class="tab" href="/cache">缓存与预取</a>
+  </nav>
+</div>
+
+<main>
+  <section class="stats">
+    <div class="stat">
+      <div class="stat-label">监听端口</div>
+      <div class="stat-value" id="st-listen">-</div>
+      <div class="stat-hint" id="st-listen-hint">-</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">缓存占用</div>
+      <div class="stat-value" id="st-cache">-</div>
+      <div class="bar"><i id="st-cache-bar" style="width:0%"></i></div>
+      <div class="stat-hint" id="st-cache-hint">-</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">STRM 索引</div>
+      <div class="stat-value" id="st-strm">-</div>
+      <div class="stat-hint" id="st-strm-hint">-</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">预取 / 播放</div>
+      <div class="stat-value" id="st-prefetch">-</div>
+      <div class="stat-hint" id="st-prefetch-hint">-</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>正在播放</h2></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>当前文件</th>
+            <th style="width:140px">客户端</th>
+            <th style="width:240px">播放进度</th>
+          </tr>
+        </thead>
+        <tbody id="play-body"><tr><td colspan="3" class="empty">当前没有正在播放的视频</td></tr></tbody>
+      </table>
+    </div>
+    <p class="note">只显示当前正在播放的视频（播放器断开连接后自动消失）。播放进度优先采用播放器上报的真实进度（Emby / Jellyfin 系客户端），没有上报时按平均码率随时间估算，不会随播放器的缓冲/预读提前跳动；客户端优先显示识别到的播放器名称，识别不到时显示 IP。</p>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>预缓存</h2>
+      <div>
+        <button class="btn small ghost" id="btn-refresh-strm">重建 STRM 索引</button>
+        <button class="btn small danger" id="btn-clear-cache">清空缓存</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>缓存文件（实际路径）</th>
+            <th style="width:96px">状态</th>
+            <th style="width:220px">缓存进度</th>
+            <th style="width:90px">大小</th>
+          </tr>
+        </thead>
+        <tbody id="cache-body"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <p class="note">这里只显示预取中的下一集任务：取到设置中的「预取时长」阈值后即停止预取并移出列表（缓存文件保留在磁盘上）。正在播放的视频不会出现在此列表，播放时只按播放器的请求被动缓存已读取到的数据，不额外占用播放请求资源。</p>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>运行日志</h2></div>
+    <pre class="logs" id="logs">等待日志…</pre>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script src="/common.js"></script>
+<script>
+function renderOverview(d) {
+  const c = d.cache;
+  const listeners = d.listeners || [];
+  const okCount = listeners.filter(l => l.ok).length;
+  $('#st-listen').textContent = `${okCount} / ${listeners.length}`;
+  $('#st-listen-hint').textContent = listeners.length
+    ? listeners.map(l => l.port + (l.ok ? '' : '!')).join(' · ')
+    : '未配置监听';
+
+  const used = c.used_bytes || 0;
+  const max = c.max_bytes || 1;
+  const pct = Math.min(100, Math.max(0, used * 100 / max));
+  $('#st-cache').textContent = `${fmtGB(used)} / ${fmtGB(max)}`;
+  const bar = $('#st-cache-bar');
+  bar.style.width = pct.toFixed(1) + '%';
+  bar.parentElement.classList.toggle('ok', pct >= 95);
+  const free = c.disk_free != null ? ` · 磁盘剩余 ${fmtGB(c.disk_free)}` : '';
+  $('#st-cache-hint').textContent = `${c.entry_count} 个条目${free} · ${c.enabled ? c.dir : '缓存已关闭'}`;
+
+  $('#st-strm').textContent = `${c.strm_entries} 条`;
+  $('#st-strm-hint').textContent = `索引 ${c.strm_exists ? '正常' : '目录未找到'} · 更新于 ${fmtTime(c.strm_last_refresh)}`;
+
+  $('#st-prefetch').textContent = `${c.active_prefetch} 个预取中`;
+  $('#st-prefetch-hint').textContent = `${c.play.length} 路播放 · ${c.prefetch_next ? '预取开启' : '预取关闭'}`;
+
+  // cache entries
+  const cb = $('#cache-body');
+  if (!c.entries.length) {
+    cb.innerHTML = '<tr><td colspan="4" class="empty">暂无预取中的任务：播放进度达到触发进度后会开始预取下一集，达到预取阈值后自动移出列表</td></tr>';
+  } else {
+    cb.innerHTML = c.entries.map(e => {
+      let st;
+      if (e.kind === 'playing') st = '<span class="badge prefetching">播放中</span>';
+      else if (e.status === 'complete') st = '<span class="badge complete">已完成</span>';
+      else if (e.status === 'prefetching') st = '<span class="badge prefetching">预取中</span>';
+      else st = '<span class="badge failed">已暂停</span>';
+      const full = e.rel_path || e.name;
+      return `<tr>
+        <td><div class="cell-name" title="${esc(full)}">${esc(midTruncate(full, 38))}</div></td>
+        <td>${st}</td>
+        <td><div class="mini-bar"><i style="width:${Math.min(100, e.ready_pct)}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${e.ready_pct}%</div></td>
+        <td>${e.total_mb >= 1024 ? (e.total_mb / 1024).toFixed(2) + ' GB' : e.total_mb + ' MB'}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  // playing now
+  const pb = $('#play-body');
+  if (!c.play.length) {
+    pb.innerHTML = '<tr><td colspan="3" class="empty">当前没有正在播放的视频</td></tr>';
+  } else {
+    pb.innerHTML = c.play.map(p => {
+      const pp = Math.max(0, Math.min(100, p.pct || 0));
+      const ptext = p.dur_sec > 0
+        ? `${fmtDur(p.pos_sec)} / ${fmtDur(p.dur_sec)} · ${pp}%`
+        : `${pp}%`;
+      const full = p.rel_path || p.name;
+      const who = p.player ? p.player : p.client;
+      const whoTitle = p.player ? `${p.player} · ${p.client}` : p.client;
+      return `<tr>
+        <td><div class="cell-name" style="max-width:340px" title="${esc(full)}">${esc(midTruncate(full, 42))}</div><div class="muted" style="font-size:11px">${p.total_gb} GB</div></td>
+        <td class="muted" title="${esc(whoTitle)}">${esc(who)}</td>
+        <td><div class="mini-bar"><i style="width:${pp}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${ptext}</div></td>
+      </tr>`;
+    }).join('');
+  }
+
+  const logs = $('#logs');
+  const text = (d.logs && d.logs.length) ? d.logs.join('\n') : '暂无日志';
+  const stick = logs.scrollTop + logs.clientHeight >= logs.scrollHeight - 30;
+  logs.textContent = text;
+  if (stick) logs.scrollTop = logs.scrollHeight;
+}
+
+document.addEventListener('click', async (e) => {
+  if (e.target.closest('#btn-clear-cache')) {
+    if (!confirm('确定清空所有已缓存的剧集文件？正在进行的预取也会停止。')) return;
+    try {
+      const d = await api('/api/action', { method: 'POST', body: { action: 'clear_cache' } });
+      toast(`缓存已清空（${d.result.removed_files} 个文件）`, 'ok');
+      await loadOverview();
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
+  if (e.target.closest('#btn-refresh-strm')) {
+    try {
+      const d = await api('/api/action', { method: 'POST', body: { action: 'refresh_index' } });
+      toast(`STRM 索引已重建，共 ${d.result.entries} 条`, 'ok');
+      await loadOverview();
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
+});
+
+initPage({ onOverview: renderOverview, pollMs: 1000 });
+</script>
+</body>
+</html>

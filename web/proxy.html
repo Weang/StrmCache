@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>StrmCache · 媒体库反向代理</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="header-wrap">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">SC</div>
+      <div style="min-width:0">
+        <div class="title">StrmCache</div>
+        <div class="sub">网盘挂载缓存工具 · 转发网关 + 剧集预缓存 · v<span id="ver">-</span></div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="local-ip" class="pill" title="本机局域网 IP">本机 IP: -</span>
+      <span id="health-pill" class="pill">连接中</span>
+      <button id="btn-reload" class="btn ghost small" title="放弃未保存的修改，重新读取配置">重置</button>
+      <button id="btn-save" class="btn primary small">保存并应用<span class="dirty-dot"></span></button>
+    </div>
+  </header>
+  <nav class="tabs">
+    <a class="tab" href="/">首页</a>
+    <a class="tab" href="/routes">路由转发</a>
+    <a class="tab active" href="/proxy">媒体库反代</a>
+    <a class="tab" href="/cache">缓存与预取</a>
+  </nav>
+</div>
+
+<main>
+  <section class="card" id="proxy-card" data-dirty>
+    <div class="card-head">
+      <h2>媒体库反向代理</h2>
+      <button class="btn small" id="btn-add-proxy">+ 添加反代</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="w-sw" style="text-align:center">启用</th>
+            <th>名称</th>
+            <th>监听端口</th>
+            <th>媒体库地址</th>
+            <th class="w-kind">类型</th>
+            <th class="w-sw" style="text-align:center">播放缓存</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="proxy-body"></tbody>
+      </table>
+    </div>
+    <p class="note">
+      本模块是 <b>媒体库反向代理</b>：填写监听端口与媒体库地址（协议 + IP + 端口，通常是 Emby / Jellyfin / 飞牛影视 的 HTTP 端口），
+      再把客户端里的媒体服务器地址改为 <code>http://本机IP:监听端口</code> 即可，无需修改媒体库本身。
+      播放时，代理会通过媒体库接口把 <code>/emby/Videos/{id}/stream</code> 等播放流解析回底层 STRM 播放地址，复用 STRM 路由的缓存与下一集预取（与直连 STRM 共用同一份缓存与 key）；
+      同时读取客户端上报的真实播放进度（<code>Sessions/Playing/Progress</code> 的 <code>PositionTicks</code>）来触发预取，避免播放器缓冲/预读带偏进度。
+      需要先在 <a href="/routes">「路由转发」</a> 中至少有一条启用并开启「播放缓存」的 STRM 路由。保存时会校验端口范围、与管理端口 <code>5210</code> 是否冲突、以及是否与其他路由或反代重复。
+    </p>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script src="/common.js"></script>
+<script>
+const KIND_LABELS = { emby: 'Emby', jellyfin: 'Jellyfin', fnos: '飞牛影视' };
+
+function kindOptions(selected) {
+  return Object.entries(KIND_LABELS)
+    .map(([v, label]) => `<option value="${v}"${selected === v ? ' selected' : ''}>${label}</option>`)
+    .join('');
+}
+
+function proxyRowHtml(p) {
+  return `<tr>
+    <td class="w-sw"><label class="switch"><input type="checkbox" data-f="enabled" ${p.enabled ? 'checked' : ''}><span></span></label></td>
+    <td><input class="cell-input" data-f="name" value="${esc(p.name)}" placeholder="名称"></td>
+    <td class="w-num"><input class="cell-input num" data-f="listen" type="number" min="1024" max="65535" value="${esc(p.listen)}" placeholder="5303"></td>
+    <td><input class="cell-input wide" data-f="target" value="${esc(p.target)}" placeholder="http://192.168.1.10:8096"></td>
+    <td class="w-kind"><select class="cell-input" data-f="kind">${kindOptions(p.kind || 'emby')}</select></td>
+    <td class="w-sw"><label class="switch"><input type="checkbox" data-f="cache_play" ${p.cache_play ? 'checked' : ''}><span></span></label></td>
+    <td class="w-act"><div class="row-actions"><button class="btn tiny ghost" data-act="test">测试</button><button class="btn tiny danger" data-act="del">删除</button></div></td>
+  </tr>`;
+}
+
+function renderProxies(proxies) {
+  const body = $('#proxy-body');
+  if (!proxies.length) {
+    body.innerHTML = '<tr><td colspan="7" class="empty">还没有媒体库反向代理，点击右上角「添加反代」</td></tr>';
+    return;
+  }
+  body.innerHTML = proxies.map(proxyRowHtml).join('');
+}
+
+function collectProxies() {
+  const used = new Set();
+  const routePorts = new Set(((CONFIG && CONFIG.routes) || []).map(r => r.listen));
+  const proxies = $$('#proxy-body tr').map(tr => {
+    const get = f => tr.querySelector(`[data-f="${f}"]`);
+    if (!get('name')) return null;
+    const name = (get('name').value || '').trim();
+    const listenRaw = (get('listen').value || '').trim();
+    if (!name) throw new Error('反代名称不能为空');
+    if (!/^\d+$/.test(listenRaw)) throw new Error(`反代「${name}」监听端口需要填写整数`);
+    const listen = parseInt(listenRaw, 10);
+    if (listen < 1024 || listen > 65535) throw new Error(`反代「${name}」监听端口需在 1024–65535 之间`);
+    if (listen === META.admin_port) throw new Error(`反代「${name}」监听端口不能与管理端口 ${META.admin_port} 冲突`);
+    if (used.has(listen)) throw new Error(`监听端口 ${listen} 被多条媒体库反代重复使用`);
+    if (routePorts.has(listen)) throw new Error(`监听端口 ${listen} 已被路由转发占用`);
+    used.add(listen);
+    const target = (get('target').value || '').trim();
+    if (!target) throw new Error(`反代「${name}」媒体库地址不能为空`);
+    return {
+      name,
+      listen,
+      target,
+      kind: get('kind').value,
+      cache_play: get('cache_play').checked,
+      enabled: get('enabled').checked,
+    };
+  }).filter(Boolean);
+  return { proxies };
+}
+
+async function testTarget(target) {
+  if (!target) { toast('请先填写媒体库地址', 'err'); return; }
+  try {
+    const d = await api('/api/action', { method: 'POST', body: { action: 'test_target', target } });
+    const r = d.result;
+    if (r.ok) toast(`媒体库可达：HTTP ${r.status} · ${r.ms} ms`, 'ok');
+    else toast(`媒体库不可达：${r.error || '连接失败'}`, 'err');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+document.addEventListener('click', (e) => {
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn) {
+    const tr = actBtn.closest('tr');
+    const act = actBtn.dataset.act;
+    if (act === 'del') {
+      tr.remove();
+      if (!$$('#proxy-body tr [data-f="name"]').length) renderProxies([]);
+      markDirty();
+    } else if (act === 'test') {
+      const target = tr.querySelector('[data-f="target"]').value.trim();
+      testTarget(target);
+    }
+    return;
+  }
+  if (e.target.closest('#btn-add-proxy')) {
+    const body = $('#proxy-body');
+    if (!body.querySelector('[data-f="name"]')) body.innerHTML = '';
+    const usedPorts = $$('#proxy-body [data-f="listen"]').map(el => parseInt(el.value, 10)).filter(Number.isFinite);
+    const routePorts = ((CONFIG && CONFIG.routes) || []).map(r => r.listen);
+    let nextPort = 5303;
+    while (usedPorts.includes(nextPort) || routePorts.includes(nextPort) || nextPort === META.admin_port) nextPort++;
+    body.insertAdjacentHTML('beforeend', proxyRowHtml({
+      name: '新媒体库', listen: nextPort, target: 'http://127.0.0.1:8096', kind: 'emby', cache_play: true, enabled: true,
+    }));
+    markDirty();
+    const last = body.lastElementChild;
+    const inp = last && last.querySelector('[data-f="name"]');
+    if (inp) { inp.focus(); inp.select(); }
+    return;
+  }
+});
+
+initPage({
+  onConfig: (cfg) => renderProxies(cfg.proxies || []),
+  collect: collectProxies,
+  pollMs: 5000,
+});
+</script>
+</body>
+</html>
