@@ -46,11 +46,48 @@ import media_proxy
 
 # --------------------------------------------------------------------------- constants
 APP_VERSION = "1.0.0"
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.environ.get("CONFIG_PATH") or os.path.join(BASE_DIR, "config", "config.json")
+FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def _default_app_home() -> str:
+    """桌面打包版（或显式设置 STRMCACHE_HOME）的配置/数据默认目录。"""
+    explicit = os.environ.get("STRMCACHE_HOME", "").strip()
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    if not FROZEN:
+        return ""
+    if sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    elif os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "StrmCache")
+
+
+APP_HOME = _default_app_home()
+if FROZEN:
+    # PyInstaller 打包后源码/web 资源位于临时解压目录（_MEIPASS），不是可写目录
+    BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if APP_HOME:
+    _DEFAULT_CONFIG_PATH = os.path.join(APP_HOME, "config", "config.json")
+    _DEFAULT_DATA_DIR = os.path.join(APP_HOME, "data")
+    _USER_HOME = os.path.expanduser("~") or APP_HOME
+    _DEFAULT_CACHE_ROOTS = [_USER_HOME]
+    _DEFAULT_CACHE_DIR = os.path.join(_USER_HOME, "Movies" if sys.platform == "darwin" else "Videos", "StrmCache")
+    _DEFAULT_STRM_ROOT = os.path.join(_USER_HOME, "Strm")
+else:
+    _DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "config", "config.json")
+    _DEFAULT_DATA_DIR = os.path.join(BASE_DIR, "data")
+    _DEFAULT_CACHE_ROOTS = [os.path.join(BASE_DIR, "cache")]
+    _DEFAULT_CACHE_DIR = ""
+    _DEFAULT_STRM_ROOT = "/strm"
+CONFIG_PATH = os.environ.get("CONFIG_PATH") or _DEFAULT_CONFIG_PATH
 # 应用数据目录：保存缓存元数据与手动任务 JSON，与缓存文件目录分离，
 # 缓存目录内只放视频文件，用户手动删除视频后不会出现残留的 json 元数据。
-DATA_DIR = os.path.normpath(os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data"))
+DATA_DIR = os.path.normpath(os.environ.get("DATA_DIR") or _DEFAULT_DATA_DIR)
 META_DIR = os.path.join(DATA_DIR, "meta")
 JOBS_FILE = os.path.join(DATA_DIR, "manual_jobs.json")
 PROTECTED_FILE = os.path.join(DATA_DIR, "protected.json")
@@ -73,11 +110,12 @@ WEB_FILES = {
 ADMIN_PORT = int(os.environ.get("ADMIN_PORT", "5210"))
 ROUTE_PORT_BASE = 5302  # 旧配置缺少监听端口时的默认起始端口；路径前缀固定为 /
 ALLOWED_CACHE_ROOTS = [
-    os.path.normpath(p)
-    for p in (os.environ.get("ALLOWED_CACHE_ROOTS") or os.path.join(BASE_DIR, "cache")).split(":") if p.strip()
+    os.path.normpath(os.path.expanduser(p))
+    for p in (os.environ.get("ALLOWED_CACHE_ROOTS") or os.pathsep.join(_DEFAULT_CACHE_ROOTS)).split(os.pathsep)
+    if p.strip()
 ]
-DEFAULT_CACHE_DIR = os.path.join(ALLOWED_CACHE_ROOTS[0] if ALLOWED_CACHE_ROOTS else "/vol2", "StrmCache")
-DEFAULT_STRM_ROOT = os.environ.get("STRM_ROOT") or "/strm"
+DEFAULT_CACHE_DIR = _DEFAULT_CACHE_DIR or os.path.join(ALLOWED_CACHE_ROOTS[0] if ALLOWED_CACHE_ROOTS else "/vol2", "StrmCache")
+DEFAULT_STRM_ROOT = os.environ.get("STRM_ROOT") or _DEFAULT_STRM_ROOT
 
 PROBE_TIMEOUT = 25.0
 READ_TIMEOUT = 60.0
@@ -278,7 +316,17 @@ log = logging.getLogger("StrmCache")
 
 def setup_logging():
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
-    sh = logging.StreamHandler(sys.stdout)
+    stream = sys.stdout
+    if stream is None:
+        # 桌面窗口模式（PyInstaller --windowed）没有控制台，日志写入数据目录
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            stream = open(os.path.join(DATA_DIR, "strmcache.log"), "a", encoding="utf-8", errors="replace", buffering=1)
+            sys.stdout = stream
+            sys.stderr = stream
+        except OSError:
+            stream = open(os.devnull, "w")
+    sh = logging.StreamHandler(stream)
     sh.setFormatter(fmt)
     ring = LogRing()
     ring.setFormatter(fmt)
@@ -372,6 +420,22 @@ def normalize_target(raw) -> str:
     return f"{u.scheme}://{netloc}"
 
 
+def _path_within(path: str, root: str) -> bool:
+    """path 是否位于 root 之下（排除仅前缀相似的兄弟目录），兼容 Windows 分隔符与大小写。"""
+    path = os.path.normpath(path)
+    root = os.path.normpath(root)
+    if os.name == "nt":
+        path, root = os.path.normcase(path), os.path.normcase(root)
+        sep = "\\"
+    else:
+        sep = "/"
+    return path == root or path.startswith(root.rstrip(sep) + sep)
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
 def normalize_config(raw, old: dict | None = None) -> dict:
     if not isinstance(raw, dict):
         raise ConfigError("配置格式错误")
@@ -389,11 +453,9 @@ def normalize_config(raw, old: dict | None = None) -> dict:
     if not os.path.isabs(cache_dir):
         raise ConfigError("缓存目录必须是绝对路径")
     cache_dir = os.path.normpath(cache_dir)
-    if not any(
-        cache_dir == root or cache_dir.startswith(root.rstrip("/") + "/") for root in ALLOWED_CACHE_ROOTS
-    ):
+    if not any(_path_within(cache_dir, root) for root in ALLOWED_CACHE_ROOTS):
         raise ConfigError(f"缓存目录必须位于允许的路径下: {', '.join(ALLOWED_CACHE_ROOTS)}")
-    if any(cache_dir == root.rstrip("/") for root in ALLOWED_CACHE_ROOTS) or cache_dir == "/":
+    if any(_same_path(cache_dir, root) for root in ALLOWED_CACHE_ROOTS) or os.path.dirname(cache_dir) == cache_dir:
         raise ConfigError("缓存目录请使用允许路径下的子目录")
 
     strm_root = str(pick("strm_root", old_c["strm_root"]) or "").strip()
@@ -3845,10 +3907,9 @@ class Engine:
         """浏览 STRM 索引目录（目录 + .strm 文件），供手动预缓存选择目标。"""
         root = os.path.normpath(self.hub.cfg["cache"]["strm_root"])
         raw = str(raw_path or "").strip().replace("\\", "/")
-        if raw == root or raw.startswith(root.rstrip("/") + "/"):
-            rel = os.path.relpath(raw, root).replace("\\", "/")
-            if rel == ".":
-                rel = ""
+        root_f = root.replace("\\", "/")
+        if raw == root_f or raw.startswith(root_f.rstrip("/") + "/"):
+            rel = raw[len(root_f.rstrip("/")):].strip("/")
         else:
             rel = raw.strip("/")
         parts = [x for x in rel.split("/") if x and x not in (".", "..")]
@@ -6090,10 +6151,32 @@ class Hub:
 
 
 # --------------------------------------------------------------------------- main
-def main():
+def start_app() -> Hub:
+    """启动配置、缓存引擎、监听与网页管理服务，返回 Hub（不阻塞）。"""
     ring = setup_logging()
     hub = Hub(ring)
     hub.start()
+    return hub
+
+
+def shutdown_app(hub: Hub):
+    """退出前保存缓存元数据、手动任务进度并关闭监听。"""
+    try:
+        hub.engine.prepare_shutdown()
+    except Exception as e:  # noqa
+        log.warning("退出前保存状态失败: %s", e)
+    if hub.admin_server is not None:
+        threading.Thread(target=hub.admin_server.shutdown, daemon=True).start()
+    for p in list(hub.listeners.keys()):
+        info = hub.listeners.get(p) or {}
+        srv = info.get("server")
+        if srv is not None:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+    time.sleep(0.3)
+
+
+def main():
+    hub = start_app()
 
     stop = threading.Event()
 
@@ -6102,23 +6185,16 @@ def main():
             return
         stop.set()
         log.info("收到信号 %s，正在退出", signum)
-        try:
-            # 退出前保存缓存元数据与手动任务进度，确保重启后已缓存数据与任务都保留
-            hub.engine.prepare_shutdown()
-        except Exception as e:  # noqa
-            log.warning("退出前保存状态失败: %s", e)
-        if hub.admin_server is not None:
-            threading.Thread(target=hub.admin_server.shutdown, daemon=True).start()
-        for p in list(hub.listeners.keys()):
-            info = hub.listeners.get(p) or {}
-            srv = info.get("server")
-            if srv is not None:
-                threading.Thread(target=srv.shutdown, daemon=True).start()
-        time.sleep(0.3)
+        shutdown_app(hub)
         os._exit(0)
 
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
+    for sig_name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _shutdown)
+            except (ValueError, OSError):
+                pass
     while not stop.is_set():
         time.sleep(1)
 

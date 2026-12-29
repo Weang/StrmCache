@@ -1,8 +1,8 @@
 services:
   strmcache:
     build: .
-    image: ${IMAGE_NAME:-strmcache:latest}
-    container_name: ${CONTAINER_NAME:-StrmCache}
+    image: ${IMAGE_NAME:-ghcr.io/weang/strmcache:latest}
+    container_name: ${CONTAINER_NAME:-strmcache}
     restart: unless-stopped
     # 使用桥接网络并显式发布端口，飞牛 Docker 界面才能显示「快捷端口入口」；
     # 如后续新增路由/反代监听端口，需要在这里补充对应端口映射并重建容器

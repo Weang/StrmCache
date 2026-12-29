@@ -3,6 +3,7 @@
 [![StrmCache](https://img.shields.io/badge/StrmCache-v1.0.0-6366f1?style=for-the-badge)](https://github.com/Weang/StrmCache)
 [![Python](https://img.shields.io/badge/Python-3.13%20%7C%20stdlib-3776ab?style=for-the-badge)](https://www.python.org/)
 [![Deploy](https://img.shields.io/badge/Docker%20%7C%20NAS-ready-0ea5e9?style=for-the-badge)](https://github.com/Weang/StrmCache)
+[![Release](https://img.shields.io/github/v/release/Weang/StrmCache?style=for-the-badge&color=22c55e)](https://github.com/Weang/StrmCache/releases)
 [![Stars](https://img.shields.io/github/stars/Weang/StrmCache?style=for-the-badge&color=f59e0b)](https://github.com/Weang/StrmCache/stargazers)
 
 # StrmCache
@@ -49,8 +50,8 @@ flowchart LR
 services:
   strmcache:
     build: .
-    image: ${IMAGE_NAME:-strmcache:latest}
-    container_name: ${CONTAINER_NAME:-StrmCache}
+    image: ${IMAGE_NAME:-ghcr.io/weang/strmcache:latest}
+    container_name: ${CONTAINER_NAME:-strmcache}
     restart: unless-stopped
     ports:
       - "5210:5210"   # 管理界面
@@ -79,9 +80,22 @@ STRM_DIR=/vol1/1000/Strm                 # 宿主机 STRM 目录，只读挂载�
 CACHE_ROOT=/vol00/CACHE_DISK          # 缓存根目录，容器内同路径挂载
 ```
 
-`docker compose up -d --build` 后打开 `http://<宿主机IP>:5210`。新增监听端口的路由/反代需在 `ports` 补充映射并重建容器；缓存只能建在 `CACHE_ROOT` 子目录下。
+`docker compose up -d --build` 后打开 `http://<宿主机IP>:5210`；也可直接拉取发布镜像：`docker compose pull && docker compose up -d`（`ghcr.io/weang/strmcache`）。新增监听端口的路由/反代需在 `ports` 补充映射并重建容器；缓存只能建在 `CACHE_ROOT` 子目录下。
 
 本机运行：`python3 app.py`（仅标准库，默认 `http://127.0.0.1:5210`）。
+
+### 桌面版（macOS / Windows）
+
+从 [Releases](https://github.com/Weang/StrmCache/releases) 下载安装包：
+
+| 平台 | 安装包 | 说明 |
+|---|---|---|
+| macOS（Apple Silicon） | `StrmCache-1.0.0-macOS-arm64.dmg` | 打开后把 StrmCache 拖入「应用程序」 |
+| Windows（x64） | `StrmCache-Setup-1.0.0-win-x64.exe` | 双击安装，无需管理员权限 |
+
+- 启动后常驻系统托盘 / 菜单栏并自动用默认浏览器打开 `http://127.0.0.1:5210`；托盘菜单可「打开管理界面」「打开数据目录」「退出 StrmCache」。
+- 配置与数据目录：macOS `~/Library/Application Support/StrmCache`，Windows `%APPDATA%\StrmCache`；默认缓存目录为 `~/Movies/StrmCache` / `~/Videos/StrmCache`，默认 STRM 目录 `~/Strm`，均可在页面中修改。
+- 安装包未做代码签名：macOS 首次打开请右键「打开」，Windows 若出现 SmartScreen 提示请点「更多信息 → 仍要运行」。
 
 ## 使用教程
 
