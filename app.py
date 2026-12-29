@@ -1271,14 +1271,15 @@ def safe_rel_path(rel: str) -> str:
 
 def entry_disk_bytes(ent: "CacheEntry") -> int:
     """实际占用的磁盘字节数（稀疏文件只统计已写入分块占用的块，不按文件完整大小计算）。"""
-    try:
-        st = os.stat(ent.data_path)
-    except OSError:
-        return 0
-    blocks = getattr(st, "st_blocks", None)
-    if blocks is not None:
-        return int(blocks) * 512
-    return st.st_size
+    total = 0
+    for fp in (ent.data_path, ent.sidecar_path):
+        try:
+            st = os.stat(fp)
+        except OSError:
+            continue
+        blocks = getattr(st, "st_blocks", None)
+        total += int(blocks) * 512 if blocks is not None else int(st.st_size)
+    return total
 
 
 def client_addr(handler) -> str:
@@ -1565,6 +1566,11 @@ class CacheEntry:
         self.data_path = os.path.join(directory, self.rel_path)
         self.meta_dir = META_DIR
         self.meta_path = os.path.join(self.meta_dir, key + ".json")
+        # 索引/远端分块暂存文件（放在应用数据目录，不出现在缓存共享目录）：
+        # 部分缓存时主视频文件只保留连续前缀，逻辑大小≈已缓存大小，避免稀疏文件被
+        # Mac/SMB 等按整集大小显示为占满空间；完整缓存后再合并回主文件。
+        self.sidecar_path = os.path.join(self.meta_dir, key + ".idx")
+        self.sidecar_chunks: set[int] = set()
         self.status = "prefetching" if kind == "prefetch" else "playing"  # prefetching | ready | complete | failed | playing
         self.created = time.time()
         self.last_access = time.time()
@@ -1573,7 +1579,7 @@ class CacheEntry:
         self.bytes_done = 0
         self.readers = 0
         self.meta_lock = threading.Lock()
-        self.write_lock = threading.Lock()
+        self.write_lock = threading.RLock()
         self.written: list[list[int]] = []  # 已写入磁盘的字节区间（合并后）
         self.inflight: dict[int, threading.Event] = {}  # 正在回源下载的分块：cid -> 完成事件
         self.speed_samples: list[tuple[float, int]] = []  # 最近写入采样：(时间戳, bytes_done)，用于实时速度
@@ -1670,16 +1676,95 @@ class CacheEntry:
                         self.ready[ci] = 1
             self.bytes_done = sum(min(e, self.total) - max(s, 0) for s, e in self.written)
 
+    def main_written_ranges(self) -> list[tuple[int, int]]:
+        """已写入区间中实际落在主缓存文件里的部分（排除暂存在 sidecar 的索引分块）。"""
+        cs = self.chunk_size
+        if cs <= 0:
+            return []
+        with self.write_lock:
+            side = set(self.sidecar_chunks)
+            wr = [(int(s), int(e)) for s, e in self.written]
+        out: list[tuple[int, int]] = []
+        for s, e in wr:
+            lo = s
+            while lo < e:
+                cid = lo // cs
+                cend = min(e, (cid + 1) * cs)
+                if cid not in side:
+                    out.append((lo, cend))
+                lo = cend
+        return out
+
+    def main_end(self) -> int:
+        """主缓存文件应有的逻辑末尾（不把远端索引分块算进去）。"""
+        rs = self.main_written_ranges()
+        return max((e for _s, e in rs), default=0)
+
+    def materialize_sidecar(self) -> bool:
+        """缓存完整后把 sidecar 里的索引分块合并回主缓存文件，使文件成为完整连续视频。"""
+        with self.write_lock:
+            chunks = set(self.sidecar_chunks)
+        if not chunks:
+            return True
+        if not os.path.isfile(self.sidecar_path):
+            with self.write_lock:
+                self.sidecar_chunks.clear()
+            return False
+        mfd = sfd = -1
+        try:
+            mfd = os.open(self.data_path, os.O_RDWR | os.O_CREAT, 0o644)
+            sfd = os.open(self.sidecar_path, os.O_RDONLY)
+            cs = self.chunk_size
+            for cid in sorted(chunks):
+                cstart = cid * cs
+                cend = min(self.total, cstart + cs)
+                off = cstart
+                while off < cend:
+                    want = min(1024 * 1024, cend - off)
+                    buf = os.pread(sfd, want, off)
+                    if not buf:
+                        break
+                    done = 0
+                    while done < len(buf):
+                        done += os.pwrite(mfd, buf[done:], off + done)
+                    off += len(buf)
+            try:
+                if os.fstat(mfd).st_size > self.total:
+                    os.ftruncate(mfd, self.total)
+            except OSError:
+                pass
+        except OSError as e:
+            log.warning("合并索引分块失败 %s: %s", self.rel_path, e)
+            return False
+        finally:
+            for fd0 in (sfd, mfd):
+                if fd0 >= 0:
+                    try:
+                        os.close(fd0)
+                    except OSError:
+                        pass
+        try:
+            os.unlink(self.sidecar_path)
+        except OSError:
+            pass
+        with self.write_lock:
+            self.sidecar_chunks.clear()
+        return True
+
     def save_meta(self, complete: bool):
         if self.removed:
             return
+        if complete:
+            # 完整缓存：先把暂存的索引分块合并回主文件，再写完成标记
+            self.materialize_sidecar()
         if not os.path.isfile(self.data_path):
             # 缓存视频文件已被用户手动删除：丢弃旧元数据，下次用到时作为新任务重新拉取
             self.removed = True
-            try:
-                os.unlink(self.meta_path)
-            except OSError:
-                pass
+            for fp0 in (self.meta_path, self.sidecar_path):
+                try:
+                    os.unlink(fp0)
+                except OSError:
+                    pass
             return
         with self.write_lock:
             written = [list(x) for x in self.written]
@@ -1694,6 +1779,7 @@ class CacheEntry:
             "n_chunks": self.n_chunks,
             "headers": self.headers,
             "written": written,
+            "sidecar_chunks": sorted(int(c) for c in self.sidecar_chunks),
             "complete": complete,
             "status": self.status,
             "goal_bytes": int(self.goal_bytes or 0),
@@ -1962,10 +2048,11 @@ class Engine:
                 rel_path = safe_rel_path(meta.get("rel_path") or "")
                 if not target or not path or not rel_path or key != cache_key(target, path):
                     log.info("忽略无效缓存元数据 %s", fn)
-                    try:
-                        os.unlink(mp)
-                    except OSError:
-                        pass
+                    for fp0 in (mp, os.path.join(meta_dir, str(key) + ".idx")):
+                        try:
+                            os.unlink(fp0)
+                        except OSError:
+                            pass
                     continue
                 kind = meta.get("kind") or "prefetch"
                 dp = os.path.join(directory, rel_path)
@@ -1982,15 +2069,16 @@ class Engine:
                 if disk_size < 0:
                     # 缓存视频文件已被用户手动删除：移除旧元数据，下次用到时按新任务重新拉取
                     log.info("缓存文件缺失，移除旧元数据并作为新任务: %s", rel_path)
-                    try:
-                        os.unlink(mp)
-                    except OSError:
-                        pass
+                    for fp0 in (mp, os.path.join(meta_dir, str(key) + ".idx")):
+                        try:
+                            os.unlink(fp0)
+                        except OSError:
+                            pass
                     continue
                 if total <= 0 or chunk_size <= 0 or disk_size > total:
-                    for p in (mp, dp):
+                    for p0 in (mp, dp, os.path.join(meta_dir, str(key) + ".idx")):
                         try:
-                            os.unlink(p)
+                            os.unlink(p0)
                         except OSError:
                             pass
                     continue
@@ -2002,32 +2090,80 @@ class Engine:
                 ent.trigger_reason = str(meta.get("trigger_reason") or "")
                 ent.failed_reason = str(meta.get("failed_reason") or "")
                 ent.index_plan = meta.get("index_plan") if isinstance(meta.get("index_plan"), dict) else None
-                ent.written = [
+                side: set[int] = set()
+                for c in (meta.get("sidecar_chunks") or []):
+                    try:
+                        ci = int(c)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 < ci < ent.n_chunks:
+                        side.add(ci)
+                ent.sidecar_chunks = side
+                written = [
                     [max(0, int(x[0])), min(total, int(x[1]))] for x in (meta.get("written") or [])
                     if isinstance(x, (list, tuple)) and len(x) == 2
                     and 0 <= int(x[0]) < int(x[1]) <= total
                 ]
+                try:
+                    side_size = os.path.getsize(ent.sidecar_path)
+                except OSError:
+                    side_size = -1
                 if meta.get("complete"):
                     ent.written = [[0, total]]
                     ent.status = "complete"
-                elif meta.get("status") == "ready":
-                    ent.status = "ready"
-                else:
-                    ent.status = "failed"
-                # 旧缓存文件曾预分配为完整视频大小：启动时收缩到已缓存数据的末尾，只保留已缓存部分占用的空间
-                max_end = max((int(e) for _s, e in ent.written), default=0)
-                if disk_size > max_end:
+                    if side:
+                        ent.materialize_sidecar()
                     try:
-                        os.truncate(dp, max_end)
-                        disk_size = max_end
+                        disk_size = os.path.getsize(dp)
+                    except OSError:
+                        disk_size = 0
+                    try:
+                        if disk_size > total:
+                            os.truncate(dp, total)
                     except OSError:
                         pass
-                ent.written = [
-                    [int(s), min(int(e), disk_size)] for s, e in ent.written if int(s) < disk_size
-                ]
-                ent.rebuild_ready()
-                if ent.status != "complete" and ent.total > 0 and ent.bytes_done >= ent.total:
-                    ent.status = "complete"
+                    ent.rebuild_ready()
+                else:
+                    ent.status = "ready" if meta.get("status") == "ready" else "failed"
+                    # 按每个分块的实际存放位置（主文件或 sidecar）裁剪已写入区间
+                    if side:
+                        segs: list[list[int]] = []
+                        for s0, e0 in written:
+                            lo = int(s0)
+                            while lo < int(e0):
+                                ci = lo // chunk_size
+                                ce = min(int(e0), (ci + 1) * chunk_size)
+                                lim = side_size if ci in side else disk_size
+                                if lim > lo:
+                                    segs.append([lo, min(ce, lim)])
+                                lo = ce
+                        written = _merge_intervals(segs)
+                    else:
+                        written = [[int(s0), min(int(e0), disk_size)] for s0, e0 in written
+                                   if int(s0) < disk_size]
+                    ent.written = written
+                    ent.rebuild_ready()
+                    # 旧缓存文件曾预分配为完整视频大小：收缩到主文件已缓存数据末尾
+                    main_end = ent.main_end()
+                    if disk_size > main_end:
+                        try:
+                            os.truncate(dp, main_end)
+                            disk_size = main_end
+                        except OSError:
+                            pass
+                    # 兼容旧缓存：把位于连续前缀之外的索引分块迁移到 sidecar，主文件保持紧凑
+                    plan = ent.index_plan if isinstance(ent.index_plan, dict) and ent.index_plan.get("ranges") else None
+                    if plan is not None:
+                        idx_chs = index_chunks_for_plan(plan, total, chunk_size, ent.n_chunks)
+                        sfd = self._prepare_sidecar(ent, idx_chs)
+                        if sfd >= 0:
+                            try:
+                                os.close(sfd)
+                            except OSError:
+                                pass
+                    if ent.bytes_done >= ent.total and ent.total > 0:
+                        ent.status = "complete"
+                        ent.materialize_sidecar()
                 with self.lock:
                     self.cache[key] = ent
                 loaded += 1
@@ -2567,6 +2703,93 @@ class Engine:
                 self.backoff[cache_key(target, path)] = time.time() + RETRY_COOLDOWN_SEC
             self._release_trigger(trigger_key)
 
+    def _prepare_sidecar(self, ent: "CacheEntry", index_chunks: list[int]) -> int:
+        """把位于连续缓存前缀之外的索引分块改存到应用数据目录的 sidecar。
+
+        主缓存文件因此保持紧凑（逻辑大小≈已缓存大小，不再因尾部索引被撑到整集大小）；
+        读取索引时透明地从 sidecar 提供，缓存完整后由 materialize_sidecar 合并回主文件。
+        返回打开的 sidecar fd（无需 sidecar 时返回 -1）。
+        """
+        cs = ent.chunk_size
+        if cs <= 0 or ent.total <= 0:
+            return -1
+        with ent.write_lock:
+            wr = [[int(s), int(e)] for s, e in ent.written]
+            existing = {c for c in ent.sidecar_chunks if 0 < c < ent.n_chunks}
+        # 连续缓存前缀末端：只有落在该前缀之外的索引分块才需要暂存到 sidecar
+        pe = 0
+        for s0, e0 in wr:
+            if s0 <= pe:
+                pe = max(pe, e0)
+            else:
+                break
+        targets = {c for c in index_chunks if c > 0 and c * cs >= pe}
+        need = targets | existing
+        if not need:
+            return -1
+        try:
+            os.makedirs(ent.meta_dir, exist_ok=True)
+            sfd = os.open(ent.sidecar_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as e:
+            log.warning("无法创建索引暂存文件 %s: %s", ent.sidecar_path, e)
+            return -1
+        mfd = -1
+        added = need - existing
+        try:
+            need_copy = [c for c in sorted(need) if c not in existing]
+            # 先登记归属再搬运：并发写入（播放透传）从此分块新到的字节会直接写入 sidecar，
+            # 主文件只负责搬走此前已有的字节，避免两边竞态丢数据
+            if added:
+                with ent.write_lock:
+                    ent.sidecar_chunks.update(added)
+            if need_copy:
+                mfd = os.open(ent.data_path, os.O_RDWR)
+                for cid in need_copy:
+                    cstart = cid * cs
+                    cend = min(ent.total, cstart + cs)
+                    for s0, e0 in wr:
+                        a = max(s0, cstart)
+                        b = min(e0, cend)
+                        if a >= b:
+                            continue
+                        # 主文件里已写入的该分块数据（含旧版缓存或播放透传的部分）搬到 sidecar
+                        off = a
+                        while off < b:
+                            want = min(1024 * 1024, b - off)
+                            buf = os.pread(mfd, want, off)
+                            if not buf:
+                                break
+                            done = 0
+                            while done < len(buf):
+                                done += os.pwrite(sfd, buf[done:], off + done)
+                            off += len(buf)
+            ent.save_meta(False)
+            # 收缩主缓存文件：去掉远端索引分块留下的稀疏空洞尺寸，只保留主文件实际缓存的前缀
+            main_end = ent.main_end()
+            try:
+                if os.path.getsize(ent.data_path) > main_end:
+                    os.truncate(ent.data_path, main_end)
+            except OSError:
+                pass
+        except OSError as e:
+            # 搬运失败：撤销本次新登记的 sidecar 归属（主文件尚未截断，数据仍完整）
+            if added:
+                with ent.write_lock:
+                    ent.sidecar_chunks.difference_update(added)
+            log.warning("索引分块迁移到暂存文件失败 %s: %s", ent.rel_path, e)
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+            sfd = -1
+        finally:
+            if mfd >= 0:
+                try:
+                    os.close(mfd)
+                except OSError:
+                    pass
+        return sfd
+
     def _prefetch_runner(self, target: str, path: str, reason: str, trigger_key: str | None,
                          goal_bytes: int = 0, manual: bool = False,
                          probe: tuple[int, dict] | None = None,
@@ -2694,10 +2917,12 @@ class Engine:
                  ent.n_chunks, workers, resume, manual, ent.rel_path)
         with self.lock:
             if self.cache.get(key) is not ent or (not for_play and ent.kind != "prefetch"):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                for fd0 in (fd, sfd):
+                    if fd0 >= 0:
+                        try:
+                            os.close(fd0)
+                        except OSError:
+                            pass
                 return "skipped:条目状态已变化"
 
         q: "queue.Queue[int]" = queue.Queue()
@@ -2715,6 +2940,7 @@ class Engine:
             ent.index_plan = plan
             ent.save_meta(False)
         index_chunks = index_chunks_for_plan(plan, total, chunk_size, ent.n_chunks)
+        sfd = self._prepare_sidecar(ent, index_chunks)
         index_set = set(index_chunks)
         queued: set[int] = set()
         failed_idx: list[int] = []
@@ -2749,10 +2975,12 @@ class Engine:
                 enqueue(i)
         pending = q.qsize()
         if pending == 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            for fd0 in (fd, sfd):
+                if fd0 >= 0:
+                    try:
+                        os.close(fd0)
+                    except OSError:
+                        pass
             ent.mark_written(0, total)
             if for_play:
                 ent.status = "playing"
@@ -2828,7 +3056,8 @@ class Engine:
                                 block = resp.read(min(STREAM_BLOCK, want - got))
                                 if not block:
                                     break
-                                n = os.pwrite(fd, block, off)
+                                target_fd = sfd if (sfd >= 0 and idx in ent.sidecar_chunks) else fd
+                                n = os.pwrite(target_fd, block, off)
                                 off += n
                                 got += n
                             if aborted:
@@ -2910,10 +3139,12 @@ class Engine:
             phase[0] = "data"
         for t in threads:
             t.join()
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        for fd0 in (fd, sfd):
+            if fd0 >= 0:
+                try:
+                    os.close(fd0)
+                except OSError:
+                    pass
         ent.last_access = time.time()
         if index_failed and not job_stopped() and not self.shutting_down:
             label = plan.get("label") or "索引/头信息"
@@ -2978,9 +3209,11 @@ class Engine:
                 if ent.status == "complete" and ent.bytes_done < total:
                     ent.status = "ready"
                 keep = max((int(e) for _s, e in ent.written), default=0)
+            # 主缓存文件只保留实际落在主文件里的数据末尾（索引分块在 sidecar，不撑大主文件）
+            main_keep = ent.main_end()
             try:
-                if os.path.getsize(ent.data_path) > keep:
-                    os.truncate(ent.data_path, keep)
+                if os.path.getsize(ent.data_path) > main_keep:
+                    os.truncate(ent.data_path, main_keep)
             except OSError:
                 pass
         if ent.kind != "prefetch":
@@ -3925,10 +4158,11 @@ class Engine:
             with self.lock:
                 if self.cache.get(key) is ent:
                     self.cache.pop(key, None)
-            try:
-                os.unlink(ent.meta_path)
-            except OSError:
-                pass
+            for fp0 in (ent.meta_path, ent.sidecar_path):
+                try:
+                    os.unlink(fp0)
+                except OSError:
+                    pass
             log.info("CACHE 缓存文件缺失，按新任务重新拉取: %s", ent.rel_path)
         try:
             self._stream_passthrough(handler, target, upstream_rest, head_only, track=not head_only,
@@ -3942,6 +4176,37 @@ class Engine:
                     handler._send_json(502, {"error": f"上游不可达: {e}", "target": target})
             except Exception:
                 pass
+
+    def _open_sidecar_fd(self, ent: CacheEntry, writable: bool = True) -> int:
+        try:
+            os.makedirs(ent.meta_dir, exist_ok=True)
+            if writable:
+                return os.open(ent.sidecar_path, os.O_RDWR | os.O_CREAT, 0o600)
+            return os.open(ent.sidecar_path, os.O_RDONLY)
+        except OSError:
+            return -1
+
+    def _cache_write_bytes(self, ent: CacheEntry, fd: int, sfd: int, off: int, block: bytes) -> int:
+        """按分块存放位置写入主缓存文件或索引 sidecar，返回（可能新打开的）sidecar fd。"""
+        if not block:
+            return sfd
+        cs = ent.chunk_size
+        done = 0
+        while done < len(block):
+            cur = off + done
+            cid = cur // cs
+            seg = min(len(block) - done, (cid + 1) * cs - cur)
+            if cid in ent.sidecar_chunks:
+                if sfd < 0:
+                    sfd = self._open_sidecar_fd(ent, True)
+                    if sfd < 0:
+                        raise OSError("无法打开索引暂存文件")
+                tfd = sfd
+            else:
+                tfd = fd
+            n = os.pwrite(tfd, block[done:done + seg], cur)
+            done += n
+        return sfd
 
     def _stream_passthrough(self, handler: "GatewayHandler", target: str, path_with_query: str,
                             head_only: bool, track: bool = True,
@@ -3957,6 +4222,7 @@ class Engine:
         key = ""
         ent = None
         fd = -1
+        sfd = -1
         try:
             conn, resp = open_upstream(target, "HEAD" if head_only else "GET", path_with_query, req_headers, READ_TIMEOUT)
             if resp is None:
@@ -4010,18 +4276,18 @@ class Engine:
                 if fd >= 0 and ent is not None:
                     off = start + sent
                     try:
-                        done = 0
-                        while done < len(block):
-                            done += os.pwrite(fd, block[done:], off + done)
+                        sfd = self._cache_write_bytes(ent, fd, sfd, off, block)
                         ent.mark_written(off, len(block))
                         ent.last_access = time.time()
                     except OSError as e:
                         log.warning("播放缓存写入失败 %s: %s", ent.rel_path, e)
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-                        fd = -1
+                        for fd0 in (fd, sfd):
+                            if fd0 >= 0:
+                                try:
+                                    os.close(fd0)
+                                except OSError:
+                                    pass
+                        fd = sfd = -1
                 sent += len(block)
                 if sid:
                     now = time.time()
@@ -4032,11 +4298,12 @@ class Engine:
             if sid:
                 self._stream_update(key, sid, sent)
         finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            for fd0 in (fd, sfd):
+                if fd0 >= 0:
+                    try:
+                        os.close(fd0)
+                    except OSError:
+                        pass
             if sid:
                 self._stream_end(key, sid)
             if conn is not None:
@@ -4090,6 +4357,11 @@ class Engine:
         except OSError:
             fd = os.open(ent.data_path, os.O_RDONLY)
             writable = False
+        sfd = -1
+        if ent.sidecar_chunks or os.path.exists(ent.sidecar_path):
+            sfd = self._open_sidecar_fd(ent, writable)
+            if sfd < 0 and writable:
+                sfd = self._open_sidecar_fd(ent, False)
         pos = start
         local_bytes = 0
         up_bytes = 0
@@ -4099,13 +4371,11 @@ class Engine:
         ua = handler.headers.get("User-Agent", UA_DEFAULT)
 
         def tee(at: int, block: bytes):
-            nonlocal writable
+            nonlocal writable, sfd
             if not writable:
                 return
             try:
-                done = 0
-                while done < len(block):
-                    done += os.pwrite(fd, block[done:], at + done)
+                sfd = self._cache_write_bytes(ent, fd, sfd, at, block)
                 ent.mark_written(at, len(block))
             except OSError as e:
                 writable = False
@@ -4126,10 +4396,15 @@ class Engine:
                         except Exception:  # noqa
                             pass
                         local_ready = cid < len(ent.ready) and ent.ready[cid]
+                if local_ready and cid in ent.sidecar_chunks and sfd < 0:
+                    sfd = self._open_sidecar_fd(ent, False)
+                    if sfd < 0:
+                        local_ready = False
                 if local_ready:
+                    rfd = sfd if cid in ent.sidecar_chunks else fd
                     off = pos
                     while off <= cend:
-                        block = os.pread(fd, min(STREAM_BLOCK, cend - off + 1), off)
+                        block = os.pread(rfd, min(STREAM_BLOCK, cend - off + 1), off)
                         if not block:
                             raise OSError("short local read")
                         handler.wfile.write(block)
@@ -4182,7 +4457,12 @@ class Engine:
                                 pass
                     pos = cend + 1
         finally:
-            os.close(fd)
+            for fd0 in (fd, sfd):
+                if fd0 >= 0:
+                    try:
+                        os.close(fd0)
+                    except OSError:
+                        pass
             if sid:
                 self._stream_update(ent.key, sid, written)
                 self._stream_end(ent.key, sid)
@@ -4195,7 +4475,7 @@ class Engine:
         """删除缓存视频文件与元数据，并清理缓存目录下因此变空的父目录。"""
         ent.removed = True
         root = self.dir
-        for fp in (ent.data_path, ent.meta_path):
+        for fp in (ent.data_path, ent.meta_path, ent.sidecar_path):
             try:
                 os.unlink(fp)
             except OSError:
@@ -4226,6 +4506,7 @@ class Engine:
         """
         total_by_rel: dict[str, int] = {}
         done_by_rel: dict[str, int] = {}
+        side_disk_by_rel: dict[str, int] = {}
         with self.lock:
             for e in self.cache.values():
                 if e.total > 0:
@@ -4255,6 +4536,13 @@ class Engine:
                             if isinstance(start, (int, float)) and isinstance(end, (int, float))
                         )
                     done_by_rel[rel] = max(done_by_rel.get(rel, 0), min(tot, done))
+                    sk = str(meta.get("key") or "")
+                    if sk:
+                        try:
+                            sst = os.stat(os.path.join(META_DIR, sk + ".idx"))
+                            side_disk_by_rel[rel] = int(getattr(sst, "st_blocks", 0)) * 512 or int(sst.st_size)
+                        except OSError:
+                            pass
             except Exception:  # noqa
                 continue
         files: list[dict] = []
@@ -4274,11 +4562,13 @@ class Engine:
                     continue
                 size = int(st.st_size)
                 disk = int(getattr(st, "st_blocks", 0)) * 512 or size
-                disk_used += disk
                 rel = os.path.relpath(fp, root).replace(os.sep, "/")
+                disk += side_disk_by_rel.pop(rel, 0)
+                disk_used += disk
                 tot = total_by_rel.get(rel, 0)
                 done = done_by_rel.get(rel)
-                cached = min(size, done) if done is not None else size
+                # 已缓存大小按元数据写入区间统计（包含暂存在 sidecar 的索引分块），不按主文件逻辑大小
+                cached = min(tot, done) if (done is not None and tot > 0) else size
                 pct = round(min(100.0, cached * 100 / tot), 1) if tot > 0 else (100.0 if cached > 0 else 0.0)
                 files.append({
                     "rel": rel,
@@ -4328,7 +4618,7 @@ class Engine:
             # 同步清除应用数据目录中的缓存元数据（保留 manual_jobs.json 的任务记录）
             try:
                 for fn in os.listdir(META_DIR):
-                    if fn.endswith(".json") or fn.endswith(".tmp"):
+                    if fn.endswith(".json") or fn.endswith(".tmp") or fn.endswith(".idx"):
                         try:
                             os.unlink(os.path.join(META_DIR, fn))
                         except OSError:
@@ -4393,10 +4683,11 @@ class Engine:
                         ent.removed = True
                         ent.stop.set()
                         self.cache.pop(key, None)
-                        try:
-                            os.unlink(ent.meta_path)
-                        except OSError:
-                            pass
+                        for fp0 in (ent.meta_path, ent.sidecar_path):
+                            try:
+                                os.unlink(fp0)
+                            except OSError:
+                                pass
                         log.info("CACHE 缓存文件已被删除，移除旧条目: %s", ent.rel_path)
                 # 播放缓存不再自动删除：播放中定期保存元数据，停止播放后转为长期缓存保留，
                 # 只有缓存总大小超过上限（LRU 淘汰）或用户手动清空时才删除文件。
