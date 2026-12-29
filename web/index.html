@@ -72,7 +72,7 @@
         <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr></tbody>
       </table>
     </div>
-    <p class="note">按「添加任务」分组显示，点击某个任务可查看组内每个 STRM 的缓存进度与速度；支持整个任务暂停、继续和取消；全部缓存完成后自动移出列表；任务会并行执行并在重启后续传；播放或自动预取接管时对应当前文件会从此列表移除。</p>
+    <p class="note">按「添加任务」分组显示，点击某个任务可查看组内每个 STRM 的缓存进度与速度；支持整个任务暂停、继续和取消；全部缓存完成后自动移出列表；任务会并行执行并在重启后续传；播放到未缓存完的文件时手动任务会显示「播放中暂停」并保留，文件交给播放拉取，播放结束后自动检查并继续未完成的缓存。</p>
   </section>
 
   <section class="card hidden" id="pane-files" data-pane-content="files">
@@ -243,10 +243,13 @@ function renderTasks(d) {
 let MANUAL_OPEN_BATCH = null;
 let MANUAL_OPEN_LAST = null;
 
-function manualBadge(status) {
+function manualBadge(status, reason) {
   if (status === 'running') return '<span class="badge prefetching">缓存中</span>';
   if (status === 'queued') return '<span class="badge warn">等待中</span>';
-  if (status === 'paused') return '<span class="badge warn">已暂停</span>';
+  if (status === 'paused') {
+    if (reason === 'playing') return '<span class="badge warn" title="该文件正在播放，手动预缓存暂时暂停；播放结束后会自动检查并继续">播放中暂停</span>';
+    return '<span class="badge warn">已暂停</span>';
+  }
   if (status === 'done') return '<span class="badge complete">已完成</span>';
   if (status === 'cancelled') return '<span class="badge idle">已取消</span>';
   return '<span class="badge failed">失败</span>';
@@ -274,6 +277,7 @@ function manualBatchActions(g) {
     return `${btn('pause', '暂停')} ${btn('cancel', '取消')}`;
   }
   if (g.status === 'paused') {
+    if (g.pause_reason === 'playing') return `${btn('cancel', '取消')} ${btn('delete', '移除')}`;
     return `${btn('resume', '继续')} ${btn('cancel', '取消')} ${btn('delete', '移除')}`;
   }
   return btn('delete', '移除');
@@ -319,10 +323,10 @@ function renderManualBatchModal(d) {
   $('#batch-subtitle').textContent = subParts.join(' · ');
   $('#batch-cached').textContent = target > 0 ? `${fmtBytes(g.cached_bytes)} / ${fmtBytes(target)}` : fmtBytes(g.cached_bytes);
   $('#batch-percent').textContent = p.toFixed(1) + '%';
-  $('#batch-status').innerHTML = manualBadge(g.status);
+  $('#batch-status').innerHTML = manualBadge(g.status, g.pause_reason);
   $('#batch-bar-fill').style.width = p + '%';
   $('#batch-speed').textContent = g.speed_bps > 0 ? fmtSpeed(g.speed_bps) : '-';
-  $('#batch-meta').textContent = `总目标 ${target > 0 ? fmtBytes(target) : '-'}` + (g.total_bytes > 0 ? ` · 视频总大小 ${fmtBytes(g.total_bytes)}` : '') + ` · 已缓存 ${fmtBytes(g.cached_bytes)}`;
+  $('#batch-meta').textContent = `总目标 ${target > 0 ? fmtBytes(target) : '-'}` + (g.total_bytes > 0 ? ` · 视频总大小 ${fmtBytes(g.total_bytes)}` : '') + ` · 已缓存 ${fmtBytes(g.cached_bytes)}` + (g.pause_reason === 'playing' ? ' · 正在播放，播放结束后自动继续' : '');
   $('#batch-actions').innerHTML = manualBatchActions(g);
   const items = g.items || [];
   const rows = items.map(it => {
@@ -339,7 +343,7 @@ function renderManualBatchModal(d) {
         <div class="progress-meta"><span class="pct-text">${ip.toFixed(1)}%</span></div>
       </td>
       <td>${sol}</td>
-      <td>${manualBadge(it.status)}</td>
+      <td>${manualBadge(it.status, it.pause_reason)}</td>
     </tr>`;
   }).join('');
   $('#batch-items').innerHTML = rows || '<tr><td colspan="5" class="empty">该任务下没有文件</td></tr>';
@@ -359,6 +363,7 @@ function renderManual(d) {
       const sub = [`${g.count} 个 STRM`];
       if (g.count > 1) sub.push(`完成 ${g.done_count}/${g.count}`);
       if (g.unknown_count > 0) sub.push(`${g.unknown_count} 个待探测`);
+      if (g.pause_reason === 'playing') sub.push('正在播放，播放结束后继续');
       sub.push('点击查看每个 STRM 文件');
       const goalText = target > 0 ? fmtBytes(target) : '-';
       return `<tr class="manual-group-row" data-batch-open="${esc(g.id)}">
@@ -370,8 +375,8 @@ function renderManual(d) {
           <div class="progress-meta"><span class="pct-text">${p.toFixed(1)}%</span>${g.count > 1 ? ` <span class="muted">· 完成 ${g.done_count}/${g.count}</span>` : ''}</div>
         </td>
         <td>${g.speed_bps > 0 ? fmtSpeed(g.speed_bps) : '-'}</td>
-        <td>${manualBadge(g.status)}</td>
-        <td><div class="row-actions"><button class="btn tiny" data-batch-open="${esc(g.id)}">详情</button>${manualBatchActions(g)}</div></td>
+        <td>${manualBadge(g.status, g.pause_reason)}</td>
+        <td><div class="row-actions">${manualBatchActions(g)}</div></td>
       </tr>`;
     }).join('');
   }
@@ -499,11 +504,10 @@ function renderFolderView() {
   });
   const rows = [];
   subs.forEach(f => {
-    rows.push(`<div class="folder-row">
+    rows.push(`<div class="folder-row" data-folder-open="${esc(f.path)}" title="点击查看该文件夹">
       <span class="pick-kind">文件夹</span>
-      <span class="pick-name" title="${esc(f.path)}">${esc(f.name)}</span>
+      <span class="pick-name">${esc(f.name)}</span>
       <span class="folder-size">${fmtBytes(f.size)}<span class="muted" style="font-size:11px"> · ${f.files} 个文件</span></span>
-      <button class="btn tiny ghost" data-folder-open="${esc(f.path)}">查看</button>
       ${protectBtn(f.path, f.protected, paths)}
     </div>`);
   });
@@ -718,7 +722,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   const folderOpen = e.target.closest('[data-folder-open]');
-  if (folderOpen) {
+  if (folderOpen && !e.target.closest('[data-protect-path]')) {
     FOLDER_PATH = folderOpen.dataset.folderOpen;
     renderFolderView();
     return;

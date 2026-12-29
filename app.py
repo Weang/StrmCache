@@ -2558,10 +2558,11 @@ class Engine:
     def _ensure_playing(self, key: str, target: str, path: str, total: int,
                         headers: dict | None, start: int = 0) -> "CacheEntry | None":
         """播放真实开始时：把预取条目转为播放缓存，或新建播放缓存文件（边播边写）。"""
-        # 开始播放在手动预缓存列表中的文件：移出手动预缓存，交给播放缓存流程
-        self._detach_manual_for_key(key, "PLAY 开始播放")
         if total <= 0 or not self.hub.cfg["cache"]["enabled"]:
             return None
+        # 开始播放在手动预缓存列表中的文件：保留手动任务并标记为「播放中暂停」，
+        # 由播放缓存接手；播放结束后再检查是否完成、未完成则继续手动缓存
+        self._pause_manual_for_key(key, "playing")
         created = converted = False
         now = time.time()
         with self.lock:
@@ -3356,6 +3357,7 @@ class Engine:
         task.setdefault("goal", 0)
         task.setdefault("error", "")
         task.setdefault("cached", 0)
+        task.setdefault("pause_reason", "")
         task.setdefault("created", time.time())
         task.setdefault("updated", task["created"])
         st = str(task.get("status") or "queued")
@@ -3368,6 +3370,7 @@ class Engine:
         task["goal"] = int(task.get("goal") or 0)
         task["cached"] = int(task.get("cached") or 0)
         task["_stop"] = threading.Event()
+        task["_paused"] = False
         task["_running"] = False
         task["_thread"] = None
         task["_run_id"] = None
@@ -3442,6 +3445,11 @@ class Engine:
             if not t.get("batch"):
                 # 兼容旧版本没有分组字段的任务：同一次创建（id 前缀相同）归为同一组
                 t["batch"] = "legacy-" + str(t.get("id") or "").split("-", 1)[0]
+            # 进程重启后播放状态已丢失，因播放暂停的任务恢复排队继续缓存
+            if t.get("status") == "paused" and t.get("pause_reason") == "playing":
+                t["status"] = "queued"
+                t["pause_reason"] = ""
+                t["_paused"] = False
         with self.lock:
             for t in tasks:
                 ent = self.cache.get(t.get("key") or "")
@@ -3580,7 +3588,7 @@ class Engine:
         return [t for t in self.manual_tasks if self._batch_of(t) == batch_id]
 
     def _detach_manual_for_key(self, key: str, reason: str = "", stop: bool = True) -> bool:
-        """把某个文件移出手动预缓存列表（数据保留）。用于开始播放或自动预取接管。"""
+        """把某个文件移出手动预缓存列表（数据保留）。"""
         if not key:
             return False
         with self.jobs_lock:
@@ -3597,6 +3605,86 @@ class Engine:
         if reason:
             log.info("%s，移出手动预缓存: %s", reason, matched[0].get("rel", ""))
         return True
+
+    def _pause_manual_for_key(self, key: str, reason: str = "playing") -> int:
+        """播放开始后暂停同文件的手动预缓存任务并保留在列表中，播放结束后再继续。"""
+        if not key:
+            return 0
+        changed = 0
+        rel = ""
+        with self.jobs_lock:
+            for t in self.manual_tasks:
+                if t.get("key") != key:
+                    continue
+                st = t.get("status")
+                if st not in ("queued", "running"):
+                    continue
+                t["_paused"] = True
+                t["pause_reason"] = reason
+                t["status"] = "paused"
+                if st == "running":
+                    ev = t.get("_stop")
+                    if ev is not None:
+                        ev.set()
+                else:
+                    t["_run_id"] = None
+                t["updated"] = time.time()
+                changed += 1
+                rel = rel or str(t.get("rel") or "")
+            if changed:
+                self._save_jobs_locked()
+        if changed:
+            log.info("PLAY 开始播放，暂停手动预缓存（保留任务）: %s", rel[-60:])
+        return changed
+
+    def _resume_manual_after_play(self, key: str):
+        """播放结束后检查因播放暂停的手动任务：已达到目标则完成，否则继续缓存。"""
+        if not key:
+            return
+        with self.lock:
+            ent = self.cache.get(key)
+            ent_kind = ent.kind if ent is not None else ""
+            ent_bytes = int(ent.bytes_done) if ent is not None else 0
+            ent_total = int(ent.total) if ent is not None else 0
+        if ent_kind == "playing":
+            return
+        done, resumed = 0, 0
+        rel = ""
+        now = time.time()
+        with self.jobs_lock:
+            for t in self.manual_tasks:
+                if t.get("key") != key:
+                    continue
+                if t.get("status") != "paused" or t.get("pause_reason") != "playing":
+                    continue
+                goal = int(t.get("goal") or 0)
+                complete = (goal > 0 and ent_bytes >= goal) or (
+                    ent_total > 0 and ent_bytes >= ent_total
+                )
+                rel = rel or str(t.get("rel") or "")
+                if complete:
+                    t["_paused"] = False
+                    t["pause_reason"] = ""
+                    t["status"] = "done"
+                    t["cached"] = int(min(ent_bytes, goal) if goal > 0 else ent_bytes)
+                    t["error"] = ""
+                    done += 1
+                else:
+                    t["_paused"] = False
+                    t["pause_reason"] = ""
+                    t["status"] = "queued"
+                    t["_run_id"] = None
+                    t["_stop"] = threading.Event()
+                    resumed += 1
+                t["updated"] = now
+            if done or resumed:
+                self._prune_done_batches_locked()
+                self._save_jobs_locked()
+        if done:
+            log.info("PLAY 结束，手动预缓存已满足目标: %s", rel[-60:])
+        if resumed:
+            log.info("PLAY 结束，继续未完成的手动预缓存: %s", rel[-60:])
+            self._schedule_manual_tasks()
 
     def _takeover_manual_for_auto(self, key: str, target: str, path: str, reason: str) -> str:
         """自动预取与手动预缓存冲突时移出手动预缓存：
@@ -3803,6 +3891,7 @@ class Engine:
                     "goal": 0,
                     "error": it.get("error", ""),
                     "cached": 0,
+                    "pause_reason": "",
                     "created": now,
                     "updated": now,
                     "_stop": threading.Event(),
@@ -3837,12 +3926,14 @@ class Engine:
             if st in ("queued", "paused"):
                 task["_paused"] = False
                 task["_run_id"] = None
+                task["pause_reason"] = ""
                 task["status"] = "cancelled"
                 task["error"] = ""
                 task["updated"] = time.time()
                 self._save_jobs_locked()
             elif st == "running":
                 task["_paused"] = False
+                task["pause_reason"] = ""
                 ev = task.get("_stop")
                 if ev is not None:
                     ev.set()
@@ -3858,6 +3949,7 @@ class Engine:
             if task.get("status") not in ("queued", "running"):
                 raise ConfigError("仅可暂停等待中或缓存中的任务")
             task["_paused"] = True
+            task["pause_reason"] = ""
             task["status"] = "paused"
             ev = task.get("_stop")
             if ev is not None:
@@ -3873,7 +3965,10 @@ class Engine:
                 raise ConfigError("任务不存在")
             if task.get("status") != "paused":
                 raise ConfigError("仅可继续已暂停的任务")
+            if task.get("pause_reason") == "playing":
+                raise ConfigError("该文件正在播放，播放结束后会自动继续")
             task["_paused"] = False
+            task["pause_reason"] = ""
             task["status"] = "queued"
             task["_run_id"] = None  # 使仍在退出的旧线程结果失效
             task["_stop"] = threading.Event()  # 每次续传使用全新的停止事件
@@ -3910,6 +4005,7 @@ class Engine:
             for t in tasks:
                 if t.get("status") in ("queued", "running"):
                     t["_paused"] = True
+                    t["pause_reason"] = ""
                     t["status"] = "paused"
                     ev = t.get("_stop")
                     if ev is not None:
@@ -3929,15 +4025,23 @@ class Engine:
             tasks = self._batch_tasks_locked(batch_id)
             if not tasks:
                 raise ConfigError("任务不存在")
+            skipped_playing = 0
             for t in tasks:
                 if t.get("status") == "paused":
+                    if t.get("pause_reason") == "playing":
+                        # 因播放暂停的任务在播放结束后自动继续，此处不重复启动
+                        skipped_playing += 1
+                        continue
                     t["_paused"] = False
+                    t["pause_reason"] = ""
                     t["status"] = "queued"
                     t["_run_id"] = None  # 旧线程结果失效，由新一次运行接管
                     t["_stop"] = threading.Event()
                     t["updated"] = time.time()
                     changed += 1
             if not changed:
+                if skipped_playing:
+                    raise ConfigError("任务正在播放中，播放结束后会自动继续")
                 raise ConfigError("没有已暂停的任务")
             self._save_jobs_locked()
         self._schedule_manual_tasks()
@@ -3956,12 +4060,14 @@ class Engine:
                 if st in ("queued", "paused"):
                     t["_paused"] = False
                     t["_run_id"] = None
+                    t["pause_reason"] = ""
                     t["status"] = "cancelled"
                     t["error"] = ""
                     t["updated"] = time.time()
                     changed += 1
                 elif st == "running":
                     t["_paused"] = False
+                    t["pause_reason"] = ""
                     ev = t.get("_stop")
                     if ev is not None:
                         ev.set()
@@ -4022,10 +4128,15 @@ class Engine:
                 task["total"] = int(result.get("total") or task.get("total") or 0)
                 task["goal"] = int(result.get("goal") or task.get("goal") or 0)
                 if stop is not None and stop.is_set():
-                    task["status"] = "paused" if task.get("_paused") else "cancelled"
+                    if task.get("_paused"):
+                        task["status"] = "paused"
+                    else:
+                        task["status"] = "cancelled"
+                        task["pause_reason"] = ""
                     task["error"] = ""
                 elif st == "done":
                     task["status"] = "done"
+                    task["pause_reason"] = ""
                     task["error"] = ""
                 elif st == "stopped":
                     task["status"] = "failed"
@@ -4725,6 +4836,7 @@ class Engine:
         now = time.time()
         max_bytes = int(c["max_size_gb"] * 1024 ** 3)
         fires: list[tuple[str, str, str, float, str]] = []
+        ended_play_keys: list[str] = []
         with self.dir_lock:
             to_remove: list[tuple[str, CacheEntry, str]] = []
             with self.lock:
@@ -4789,6 +4901,7 @@ class Engine:
                         ent.status = "ready"
                         ent.save_meta(False)
                     log.info("PLAY 停止播放，已缓存 %.1f%% 保留: %s", pct, ent.rel_path)
+                    ended_play_keys.append(key)
                 # 仅当缓存总大小超过上限时按 LRU 淘汰最早访问的条目
                 remaining = list(self.cache.items())
                 total_size = sum(entry_disk_bytes(e) for _k, e in remaining)
@@ -4820,6 +4933,8 @@ class Engine:
                 log.info("%s rel=%s", reason, ent.rel_path)
         for key, target, path, ratio, client in fires:
             self._trigger_next(key, target, path, ratio, client)
+        for key in ended_play_keys:
+            self._resume_manual_after_play(key)
 
     def status_snapshot(self) -> dict:
         c = self.hub.cfg["cache"]
@@ -4961,6 +5076,7 @@ class Engine:
                 "mode": t.get("mode", "full"),
                 "value": int(t.get("value") or 0),
                 "status": st,
+                "pause_reason": str(t.get("pause_reason") or ""),
                 "error": err,
                 "total_bytes": int(total_b),
                 "goal_bytes": int(goal),
@@ -5024,12 +5140,19 @@ class Engine:
                 gpct = 0.0
             if gst in ("running", "queued", "paused") and gpct > 99.9:
                 gpct = 99.9
+            paused_items = [x for x in items if x.get("status") == "paused"]
+            g_pause_reason = (
+                "playing"
+                if paused_items and all(x.get("pause_reason") == "playing" for x in paused_items)
+                else ""
+            )
             manual_groups.append({
                 "id": grp["id"],
                 "source": grp["source"],
                 "mode": grp["mode"],
                 "value": int(grp["value"] or 0),
                 "status": gst,
+                "pause_reason": g_pause_reason,
                 "count": len(items),
                 "done_count": sum(1 for st in sts if st == "done"),
                 "failed_count": sum(1 for st in sts if st == "failed"),

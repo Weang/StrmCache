@@ -235,6 +235,7 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:104px} td.w-sw{wid
 .pick-count{flex:none; font-size:13px}
 .folder-row{display:flex; align-items:center; gap:10px; padding:9px 10px; border-radius:9px; border:1px solid transparent; min-width:0}
 .folder-row:hover{background:var(--accent-soft); border-color:var(--border)}
+.folder-row[data-folder-open]{cursor:pointer}
 .folder-row + .folder-row{border-top:1px solid var(--border)}
 .folder-size{flex:none; font-size:13px; font-weight:700; white-space:nowrap}
 .pick-controls{display:grid; grid-template-columns:auto minmax(0,1fr) 150px; gap:12px; align-items:center}
