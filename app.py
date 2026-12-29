@@ -1825,6 +1825,10 @@ class Engine:
         # 手动预缓存任务（按顺序缓存指定文件夹/STRM 文件的全部/百分比/分钟数），持久化到缓存目录
         self.jobs_lock = threading.RLock()
         self.manual_tasks: list[dict] = []
+        # 排队中的手动任务后台探测文件大小，等待阶段也能显示大小
+        self._probe_q: queue.Queue = queue.Queue()
+        self._probing_ids: set[str] = set()
+        self._probe_workers_started = False
         # 标记为「不自动删除」的文件夹或文件相对路径（文件夹对其下所有文件生效）
         self.protected_paths: set[str] = set()
         self._load_protected()
@@ -3481,6 +3485,80 @@ class Engine:
                 active += 1
         for th in started:
             th.start()
+        self._enqueue_manual_size_probes()
+
+    def _enqueue_manual_size_probes(self):
+        """为排队/暂停中的手动任务后台探测视频总大小，等待阶段即可显示大小。"""
+        if self.shutting_down:
+            return
+        with self.jobs_lock:
+            todo: list[str] = []
+            for t in self.manual_tasks:
+                tid = str(t.get("id") or "")
+                if (tid and tid not in self._probing_ids
+                        and t.get("status") in ("queued", "paused")
+                        and int(t.get("total") or 0) <= 0
+                        and t.get("target") and t.get("url_path")):
+                    self._probing_ids.add(tid)
+                    todo.append(tid)
+            if not todo:
+                return
+            if not self._probe_workers_started:
+                self._probe_workers_started = True
+                for i in range(4):
+                    threading.Thread(
+                        target=self._manual_probe_worker,
+                        name=f"manual-probe-{i}", daemon=True,
+                    ).start()
+        for tid in todo:
+            self._probe_q.put(tid)
+
+    def _manual_probe_worker(self):
+        while True:
+            tid = self._probe_q.get()
+            if tid is None:
+                return
+            try:
+                with self.jobs_lock:
+                    task = next((t for t in self.manual_tasks if t.get("id") == tid), None)
+                    if (task is None or self.shutting_down
+                            or task.get("status") not in ("queued", "paused")
+                            or int(task.get("total") or 0) > 0):
+                        continue
+                    target = str(task.get("target") or "")
+                    path = str(task.get("url_path") or "")
+                    mode = str(task.get("mode") or "full")
+                    value = int(task.get("value") or 0)
+                if not target or not path:
+                    continue
+                try:
+                    total, _hdrs = probe_upstream(target, path)
+                except Exception:  # noqa
+                    continue
+                if total <= 0:
+                    continue
+                goal = 0
+                if mode == "full":
+                    goal = int(total)
+                elif mode == "percent":
+                    goal = max(1, min(int(total), int(total * value / 100.0 + 0.5)))
+                with self.jobs_lock:
+                    task = next((t for t in self.manual_tasks if t.get("id") == tid), None)
+                    if task is None:
+                        continue
+                    changed = False
+                    if int(task.get("total") or 0) <= 0:
+                        task["total"] = int(total)
+                        changed = True
+                    if goal > 0 and int(task.get("goal") or 0) <= 0:
+                        task["goal"] = int(goal)
+                        changed = True
+                    if changed:
+                        task["updated"] = time.time()
+                        self._save_jobs_locked()
+            finally:
+                with self.jobs_lock:
+                    self._probing_ids.discard(tid)
 
     @staticmethod
     def _batch_of(task: dict) -> str:

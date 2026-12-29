@@ -334,3 +334,6 @@ td{padding:11px 12px}
 .batch-table{min-width:720px}
 .manual-group-row{cursor:pointer}
 .manual-group-row:hover td{background:var(--accent-soft)}
+.mid-path{display:flex; align-items:baseline; max-width:460px; min-width:0}
+.mid-path .mid-head{flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.mid-path .mid-tail{flex:none; white-space:nowrap}

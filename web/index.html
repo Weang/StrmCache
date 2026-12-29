@@ -279,6 +279,17 @@ function manualBatchActions(g) {
   return btn('delete', '移除');
 }
 
+function midPathHtml(rel) {
+  const s = String(rel == null ? '' : rel);
+  const chars = Array.from(s);
+  if (chars.length <= 24) return esc(s);
+  const slash = s.lastIndexOf('/');
+  let tailChars = slash >= 0 ? Array.from(s.slice(slash + 1)) : [];
+  if (!tailChars.length || tailChars.length > 18) tailChars = chars.slice(-16);
+  const headChars = chars.slice(0, chars.length - tailChars.length);
+  return `<span class="mid-head">${esc(headChars.join(''))}</span><span class="mid-tail">${esc(tailChars.join(''))}</span>`;
+}
+
 function renderManualBatchModal(d) {
   const modal = $('#manual-batch-modal');
   if (!modal) return;
@@ -321,7 +332,7 @@ function renderManualBatchModal(d) {
     const msg = it.error ? `<div class="muted" style="font-size:11px" title="${esc(it.error)}">${esc(midTruncate(it.error, 44))}</div>` : '';
     const sol = it.status === 'running' ? (it.speed_bps > 0 ? fmtSpeed(it.speed_bps) : '-') : '-';
     return `<tr>
-      <td><div class="cell-name" style="max-width:420px" title="${esc(rel)}">${esc(midTruncate(rel, 70))}</div>${msg}</td>
+      <td><div class="cell-name mid-path" title="${esc(rel)}">${midPathHtml(rel)}</div>${msg}</td>
       <td><strong>${fmtBytes(it.cached_bytes)}</strong>${itTarget > 0 ? `<div class="muted" style="font-size:11px">/ ${fmtBytes(itTarget)}</div>` : ''}</td>
       <td>
         <div class="mini-bar"><i style="width:${ip}%"></i></div>
