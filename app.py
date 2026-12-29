@@ -94,7 +94,10 @@ PLAY_JUMP_TOL = 8 * 1024 * 1024  # 判定 seek 的字节容差
 PREFETCH_WORKERS = 4  # 预取下一集时的 Range 并发连接数
 CHUNK_SIZE_MB = 4     # 缓存分块大小（MB）
 PLAY_PULL_DELAY_TENTHS = 20  # 起播后延迟 2 秒再开始整集拉取（0.1 秒为单位），先让播放器取完首个请求
-TAIL_INDEX_CHUNKS = 3    # 优先缓存的文件末尾分块数（MP4 的 moov 在末尾，起播要先取尾部）
+# 索引/头信息定位：先读小样本探测容器结构，只把真正的索引分块作为第一阶段缓存
+INDEX_HEAD_SAMPLE = 64 * 1024  # 解析容器索引时读取的头部/尾部样本大小
+INDEX_SCAN_MAX_BOXES = 32      # MP4 顶层 box 扫描上限
+INDEX_FALLBACK_TAIL_CHUNKS = 3  # 无法定位索引时的兜底：末尾分块数（MP4 的 moov 常在末尾）
 UA_DEFAULT = "Mozilla/5.0 (StrmCache)"
 EXT_BY_CONTENT_TYPE = {
     "video/mp4": ".mp4",
@@ -786,6 +789,372 @@ def probe_duration(target: str, path: str, total: int) -> float:
     return 0.0
 
 
+# --------------------------------------------------------------------------- container index planning
+# 不同容器的「索引 / 头信息」位置不同：
+#   MP4/MOV  : ftyp + moov（faststart 在头部，默认在末尾）
+#   MKV/WebM : EBML 头 + SeekHead/Info/Tracks 在头部，Cues 索引通常在末尾（由 SeekHead 指向）
+#   FLV      : 头部的 onMetaData 脚本 Tag（含时长与关键帧索引）
+#   AVI      : 头部 hdrl + 末尾 idx1
+#   MPEG-TS  : 无全局索引，只有开头周期性的 PAT/PMT 表
+# 缓存任务开始前先用很小的 Range 探测出索引所在字节区间，转成待缓存的分块，
+# 第一阶段只缓存这些分块，全部就绪后再开始缓存音视频帧数据。
+CONTAINER_BY_EXT = {
+    ".mp4": "mp4", ".m4v": "mp4", ".mov": "mp4", ".3gp": "mp4", ".3g2": "mp4", ".f4v": "mp4",
+    ".mkv": "mkv", ".webm": "mkv", ".mka": "mkv",
+    ".flv": "flv",
+    ".avi": "avi", ".divx": "avi",
+    ".ts": "ts", ".m2ts": "ts", ".mts": "ts", ".mpg": "ts", ".mpeg": "ts", ".vob": "ts", ".m2v": "ts",
+}
+CONTAINER_BY_CTYPE = {
+    "video/mp4": "mp4", "video/x-m4v": "mp4", "video/quicktime": "mp4",
+    "video/x-matroska": "mkv", "video/matroska": "mkv", "video/webm": "mkv",
+    "video/x-flv": "flv", "video/x-msvideo": "avi", "video/avi": "avi", "video/msvideo": "avi",
+    "video/mp2t": "ts", "video/mpeg": "ts", "video/mp2p": "ts",
+}
+MKV_SEEK_HEAD = 0x114D9B74
+MKV_INFO = 0x1549A966
+MKV_TRACKS = 0x1654AE6B
+MKV_CLUSTER = 0x1F43B675
+MKV_CUES = 0x1C53BB6B
+
+
+def _container_family(path: str, headers: dict | None) -> str:
+    """按 STRM 播放地址的扩展名与上游 Content-Type 判断容器类型（拿到 STRM 即可判断）。"""
+    url_path = unquote(urlsplit(path).path)
+    ext = os.path.splitext(os.path.basename(url_path))[1].lower()
+    fam = CONTAINER_BY_EXT.get(ext)
+    if fam:
+        return fam
+    for k, v in (headers or {}).items():
+        if k.lower() == "content-type" and v:
+            ct = str(v).split(";", 1)[0].strip().lower()
+            fam = CONTAINER_BY_CTYPE.get(ct)
+            if fam:
+                return fam
+            break
+    return ""
+
+
+def _sniff_container(target: str, path: str, total: int) -> str:
+    """没有扩展名/Content-Type 线索时，读开头几十字节按魔数判断容器类型。"""
+    if total <= 0:
+        return ""
+    head = fetch_range(target, path, 0, min(total - 1, 511))
+    if not head:
+        return ""
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "mkv"
+    if head[:3] == b"FLV":
+        return "flv"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return "avi"
+    if len(head) >= 12 and head[4:8] in (b"ftyp", b"styp", b"free", b"moov", b"mdat", b"wide", b"skip", b"moof"):
+        return "mp4"
+    for pack_size in (188, 192):
+        if len(head) > pack_size + 1 and head[0] == 0x47 and head[pack_size] == 0x47:
+            return "ts"
+    return ""
+
+
+def _ebml_header_at(buf: bytes, pos: int):
+    eid, il = _ebml_vint(buf, pos, True)
+    sz, sl = _ebml_vint(buf, pos + il, False)
+    unknown = sz == (1 << (7 * sl)) - 1
+    return eid, il + sl, (None if unknown else sz)
+
+
+def _mkv_element_range(target: str, path: str, pos: int, total: int):
+    """读取指定偏移的 EBML 元素头，返回该元素的字节区间 [start, end]。"""
+    if pos < 0 or pos + 2 > total:
+        return None
+    hdr = fetch_range(target, path, pos, min(total - 1, pos + 15))
+    if len(hdr) < 2:
+        return None
+    try:
+        _eid, hdr_len, sz = _ebml_header_at(hdr, 0)
+    except ValueError:
+        return None
+    if sz is None or sz <= 0 or hdr_len + sz > total - pos:
+        return None
+    return [pos, pos + hdr_len + sz - 1]
+
+
+def _parse_mkv_seekhead(buf: bytes, start: int, end: int, out: dict):
+    """解析 SeekHead 内每个 Seek 条目：SeekID -> 相对 Segment 数据区的 SeekPosition。"""
+    pos = start
+    while pos + 2 <= end and pos < len(buf):
+        try:
+            eid, hlen, sz = _ebml_header_at(buf, pos)
+        except ValueError:
+            return
+        if sz is None:
+            return
+        p = pos + hlen
+        dend = min(end, p + sz)
+        if eid == 0x4DBB:
+            sid = None
+            spos = None
+            q = p
+            while q + 2 <= dend:
+                try:
+                    e2, h2, s2 = _ebml_header_at(buf, q)
+                except ValueError:
+                    break
+                if s2 is None:
+                    break
+                d2 = q + h2
+                de2 = min(dend, d2 + s2)
+                if e2 == 0x53AB and s2 <= 8:
+                    sid = int.from_bytes(buf[d2:de2], "big")
+                elif e2 == 0x53AC and s2 <= 8:
+                    spos = int.from_bytes(buf[d2:de2], "big")
+                q = d2 + s2
+            if sid is not None and spos is not None:
+                out[sid] = spos
+        pos = p + sz
+
+
+def _locate_mp4_index(target: str, path: str, total: int, chunk_size: int):
+    ranges: list[list[int]] = []
+    moov_at = None
+    pos = 0
+    for _ in range(INDEX_SCAN_MAX_BOXES):
+        if pos + 8 > total:
+            break
+        hdr = fetch_range(target, path, pos, min(total - 1, pos + 15))
+        if len(hdr) < 8:
+            break
+        size = int.from_bytes(hdr[0:4], "big")
+        typ = hdr[4:8]
+        hlen = 8
+        if size == 1:
+            if len(hdr) < 16:
+                break
+            size = int.from_bytes(hdr[8:16], "big")
+            hlen = 16
+        elif size == 0:
+            size = total - pos
+        if size < hlen or pos + size > total:
+            break
+        if typ in (b"ftyp", b"styp"):
+            ranges.append([pos, pos + size - 1])
+        elif typ in (b"moov", b"sidx", b"mfra"):
+            ranges.append([pos, pos + size - 1])
+            if typ == b"moov":
+                moov_at = pos
+                break
+        pos += size
+    if moov_at is None:
+        return None
+    where = "头部" if moov_at < total * 0.5 else "尾部"
+    return {"kind": "mp4", "label": f"MP4 moov 在{where}", "ranges": _merge_intervals(ranges)}
+
+
+def _locate_mkv_index(target: str, path: str, total: int, chunk_size: int):
+    sample = fetch_range(target, path, 0, min(total - 1, 256 * 1024 - 1))
+    if len(sample) < 8 or sample[:4] != b"\x1a\x45\xdf\xa3":
+        return None
+    try:
+        eid, hlen, sz = _ebml_header_at(sample, 0)
+    except ValueError:
+        return None
+    if eid != 0x1A45DFA3 or sz is None:
+        return None
+    ranges: list[list[int]] = [[0, hlen + sz - 1]]
+    pos = hlen + sz
+    if pos + 4 > len(sample):
+        return None
+    try:
+        eid, hlen, seg_sz = _ebml_header_at(sample, pos)
+    except ValueError:
+        return None
+    if eid != 0x18538067:
+        return None
+    seg_data = pos + hlen
+    seg_end = min(total, seg_data + seg_sz) if seg_sz is not None else total
+    seeks: dict[int, int] = {}
+    cur = seg_data
+    cues_at = None
+    while cur + 2 <= len(sample) and cur < seg_end:
+        try:
+            cid, chlen, csz = _ebml_header_at(sample, cur)
+        except ValueError:
+            break
+        if csz is None:
+            break
+        dend = cur + chlen + csz
+        if dend > total:
+            break
+        if cid in (MKV_SEEK_HEAD, MKV_INFO, MKV_TRACKS):
+            ranges.append([cur, dend - 1])
+            if cid == MKV_SEEK_HEAD:
+                try:
+                    _parse_mkv_seekhead(sample, cur + chlen, min(dend, len(sample)), seeks)
+                except Exception:  # noqa
+                    pass
+        elif cid == MKV_CUES:
+            ranges.append([cur, dend - 1])
+            cues_at = cur
+            break
+        elif cid == MKV_CLUSTER:
+            # 头部样本已经走到 Cluster，后面的顶层元素只能靠 SeekHead 定位
+            if dend <= len(sample):
+                break
+            break
+        cur = dend
+    for sid, rel in seeks.items():
+        if sid not in (MKV_INFO, MKV_TRACKS, MKV_CUES):
+            continue
+        abs_pos = seg_data + rel
+        if any(r[0] == abs_pos for r in ranges):
+            continue
+        rng = _mkv_element_range(target, path, abs_pos, total)
+        if rng:
+            ranges.append(rng)
+            if sid == MKV_CUES:
+                cues_at = abs_pos
+    if cues_at is None:
+        start = max(0, total - chunk_size * INDEX_FALLBACK_TAIL_CHUNKS)
+        ranges.append([start, total - 1])
+        label = "MKV/WebM Cues 未定位（按尾部兜底）"
+    else:
+        where = "头部" if cues_at < total * 0.5 else "尾部"
+        label = f"MKV/WebM Cues 在{where}"
+    return {"kind": "mkv", "label": label, "ranges": _merge_intervals(ranges)}
+
+
+def _locate_flv_index(target: str, path: str, total: int, chunk_size: int):
+    sample = fetch_range(target, path, 0, min(total - 1, INDEX_HEAD_SAMPLE - 1))
+    if len(sample) < 13 or sample[:3] != b"FLV":
+        return None
+    # FLV 头 9 字节 + PreviousTagSize0 4 字节，随后是第一个 Tag（onMetaData 脚本 Tag 大多在最前）
+    tag_off = 13
+    if len(sample) >= tag_off + 11 and sample[tag_off] == 0x12:
+        ds = sample[tag_off + 1] | (sample[tag_off + 2] << 8) | (sample[tag_off + 3] << 16)
+        end = tag_off + 11 + ds
+        if 0 < end <= total:
+            return {"kind": "flv", "label": "FLV 元数据/关键帧索引在头部",
+                    "ranges": [[0, end - 1]]}
+    return {"kind": "flv", "label": "FLV 元数据在头部（按头部兜底）",
+            "ranges": [[0, min(total - 1, chunk_size - 1)]]}
+
+
+def _locate_avi_index(target: str, path: str, total: int, chunk_size: int):
+    head = fetch_range(target, path, 0, min(total - 1, 11))
+    if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"AVI ":
+        return None
+    ranges: list[list[int]] = []
+    h2 = fetch_range(target, path, 12, min(total - 1, 31))
+    if len(h2) >= 12 and h2[:4] == b"LIST" and h2[8:12] == b"hdrl":
+        hdrl_size = int.from_bytes(h2[4:8], "little")
+        end = 12 + 8 + hdrl_size
+        if 0 < hdrl_size and end <= total:
+            ranges.append([0, end - 1])
+    if not ranges:
+        ranges.append([0, min(total - 1, chunk_size - 1)])
+    tail_len = min(total, INDEX_HEAD_SAMPLE)
+    tail_start = total - tail_len
+    tail = fetch_range(target, path, tail_start, total - 1)
+    i = tail.rfind(b"idx1")
+    found = False
+    if i >= 0 and i + 8 <= len(tail):
+        idx_size = int.from_bytes(tail[i + 4:i + 8], "little")
+        if idx_size >= 0 and idx_size % 16 == 0 and tail_start + i + 8 + idx_size <= total:
+            idx_at = tail_start + i
+            ranges.append([idx_at, idx_at + 8 + idx_size - 1])
+            found = True
+    if not found:
+        ranges.append([max(0, total - chunk_size * INDEX_FALLBACK_TAIL_CHUNKS), total - 1])
+    return {"kind": "avi", "label": "AVI hdrl 在头部、idx1 在尾部",
+            "ranges": _merge_intervals(ranges)}
+
+
+def _locate_ts_index(target: str, path: str, total: int, chunk_size: int):
+    # MPEG-TS 没有全局索引，PAT/PMT 表周期重复；开头取一小段即可拿到起始解码信息
+    return {"kind": "ts", "label": "MPEG-TS 无全局索引（仅起始信息）",
+            "ranges": [[0, min(total - 1, min(chunk_size, 2 * 1024 * 1024) - 1)]]}
+
+
+def _fallback_index_plan(total: int, chunk_size: int):
+    """无法识别或解析失败：头部起始分块 + 末尾分块都先缓存（兼容任意头/尾索引）。"""
+    ranges = [[0, min(total - 1, chunk_size - 1)]]
+    tail_start = max(0, total - chunk_size * INDEX_FALLBACK_TAIL_CHUNKS)
+    if tail_start > 0:
+        ranges.append([tail_start, total - 1])
+    return {"kind": "unknown", "label": "未识别容器（头部 + 尾部兜底）",
+            "ranges": _merge_intervals(ranges)}
+
+
+def _merge_intervals(ranges: list) -> list[list[int]]:
+    out: list[list[int]] = []
+    clean = []
+    for r in ranges or []:
+        try:
+            s, e = int(r[0]), int(r[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if e >= s:
+            clean.append((s, e))
+    for s, e in sorted(clean):
+        if out and s <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def locate_index_plan(target: str, path: str, total: int, headers: dict | None, chunk_size: int) -> dict:
+    """在缓存开始前定位该视频的索引/头信息字节区间（拿 STRM 路径 + Content-Type 即可判断容器）。"""
+    if total <= 0:
+        return {"kind": "unknown", "label": "空文件", "ranges": []}
+    kind = _container_family(path, headers)
+    if not kind:
+        kind = _sniff_container(target, path, total)
+    locators = {
+        "mp4": _locate_mp4_index,
+        "mkv": _locate_mkv_index,
+        "flv": _locate_flv_index,
+        "avi": _locate_avi_index,
+        "ts": _locate_ts_index,
+    }
+    plan = None
+    fn = locators.get(kind)
+    if fn is not None:
+        try:
+            plan = fn(target, path, total, chunk_size)
+        except Exception as e:  # noqa
+            log.warning("索引定位失败 kind=%s path=%s err=%s", kind, path[-60:], e)
+            plan = None
+    if not plan or not plan.get("ranges"):
+        return _fallback_index_plan(total, chunk_size)
+    fixed = []
+    for s, e in plan["ranges"]:
+        s = max(0, min(int(s), total - 1))
+        e = max(s, min(int(e), total - 1))
+        fixed.append([s, e])
+    plan["ranges"] = _merge_intervals(fixed)
+    return plan
+
+
+def index_chunks_for_plan(plan: dict | None, total: int, chunk_size: int, n_chunks: int) -> list[int]:
+    """把索引字节区间换算为需要优先缓存的分块编号（分块粒度 4MB）。"""
+    if not plan or total <= 0 or n_chunks <= 0 or chunk_size <= 0:
+        return []
+    ids: set[int] = set()
+    for r in plan.get("ranges") or []:
+        try:
+            s, e = int(r[0]), int(r[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        s = max(0, min(s, total - 1))
+        e = max(s, min(e, total - 1))
+        ci = min(n_chunks - 1, s // chunk_size)
+        cj = min(n_chunks - 1, e // chunk_size)
+        for i in range(ci, cj + 1):
+            ids.add(i)
+    return sorted(ids)
+
+
 # --------------------------------------------------------------------------- helpers
 def natkey(s: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
@@ -1215,6 +1584,8 @@ class CacheEntry:
         self.failed_chunks = 0
         self.last_meta_save = 0.0
         self.removed = False  # 缓存条目已被删除/清空，后台线程不再写元数据
+        # 索引/头信息定位结果：{"kind","label","ranges":[[start,end]],...}，持久化便于续传复用
+        self.index_plan: dict | None = None
 
     def mark_written(self, off: int, length: int):
         """记录 [off, off+length) 已写入磁盘，合并区间并更新就绪分块。"""
@@ -1329,6 +1700,7 @@ class CacheEntry:
             "manual": bool(self.manual),
             "trigger_reason": self.trigger_reason,
             "failed_reason": self.failed_reason,
+            "index_plan": self.index_plan if isinstance(self.index_plan, dict) else None,
             "created": self.created,
             "updated": time.time(),
         }
@@ -1629,6 +2001,7 @@ class Engine:
                 ent.manual = bool(meta.get("manual"))
                 ent.trigger_reason = str(meta.get("trigger_reason") or "")
                 ent.failed_reason = str(meta.get("failed_reason") or "")
+                ent.index_plan = meta.get("index_plan") if isinstance(meta.get("index_plan"), dict) else None
                 ent.written = [
                     [max(0, int(x[0])), min(total, int(x[1]))] for x in (meta.get("written") or [])
                     if isinstance(x, (list, tuple)) and len(x) == 2
@@ -2116,7 +2489,7 @@ class Engine:
 
     def _play_pull_thread(self, ent: "CacheEntry", headers: dict):
         try:
-            # 起播后先让播放器把首个请求（通常先取文件尾部索引）取完，再开始整集拉取：
+            # 起播后先让播放器把首个请求（通常先取索引分块）取完，再开始整集拉取：
             # 避免后台并发抢占上游带宽，导致起播缓冲变慢
             for _ in range(PLAY_PULL_DELAY_TENTHS):
                 time.sleep(0.1)
@@ -2333,20 +2706,27 @@ class Engine:
         need_chunks = ent.n_chunks if goal_now >= total else min(
             ent.n_chunks, (goal_now + chunk_size - 1) // chunk_size
         )
+        # 索引/头信息定位：拿 STRM 路径的扩展名 / Content-Type（必要时嗅探文件头）判断容器类型，
+        # 解析出索引在头部还是尾部及精确字节区间。第一阶段只缓存索引信息分块，
+        # 等它们全部就绪后才开始缓存音视频帧数据（预取、播放拉取、手动预缓存共用）。
+        plan = ent.index_plan if isinstance(ent.index_plan, dict) and ent.index_plan.get("ranges") else None
+        if plan is None:
+            plan = locate_index_plan(target, path, total, hdrs, chunk_size)
+            ent.index_plan = plan
+            ent.save_meta(False)
+        index_chunks = index_chunks_for_plan(plan, total, chunk_size, ent.n_chunks)
+        index_set = set(index_chunks)
         queued: set[int] = set()
         failed_idx: list[int] = []
-        # 尾部索引分块必须先下完：MP4 的 moov 在末尾，起播要先取尾部
-        tail_needed = [i for i in range(max(0, ent.n_chunks - TAIL_INDEX_CHUNKS), ent.n_chunks)
-                       if not ent.ready[i]]
+        data_chunks = [i for i in range(need_chunks) if i not in index_set]
+        log.info("%s 索引定位 kind=%s %s 字节范围=%s 分块=%s rel=%s", tag, plan.get("kind"),
+                 plan.get("label"), plan.get("ranges"), index_chunks[:24], ent.rel_path)
 
-        def tail_ready() -> bool:
-            for i in tail_needed:
-                if not ent.ready[i] and i not in failed_idx:
-                    return False
-            return True
+        def index_ready() -> bool:
+            return all(ent.ready[i] for i in index_chunks)
 
         def goal_reached() -> bool:
-            return tail_ready() and self._prefetch_reached(ent, total)
+            return index_ready() and self._prefetch_reached(ent, total)
 
         def enqueue(idx: int):
             if idx < 0 or idx >= ent.n_chunks or idx in queued or ent.ready[idx]:
@@ -2354,12 +2734,19 @@ class Engine:
             queued.add(idx)
             q.put(idx)
 
-        # 优先缓存文件尾部索引：MP4 的 moov 在文件末尾，播放器起播必须先取尾部，
-        # 先把末尾几个分块（约 12MB）拉下来，之后起播就能直接命中本地，不再回源卡顿
-        for idx in range(max(0, ent.n_chunks - TAIL_INDEX_CHUNKS), ent.n_chunks):
+        index_pending = {i for i in index_chunks if not ent.ready[i]}
+        index_failed: set[int] = set()
+        idx_lock = threading.Lock()
+        index_ev = threading.Event()
+        abort_ev = threading.Event()
+        # phase=index：只处理索引分块，队列空了 worker 等待；phase=data：帧数据分块已全部入队
+        phase = ["index" if index_pending else "data"]
+        for idx in index_chunks:
             enqueue(idx)
-        for i in range(max(0, need_chunks)):
-            enqueue(i)
+        if phase[0] == "data":
+            # 索引分块已全部就绪（续传或小文件）：直接排队视频帧数据分块
+            for i in data_chunks:
+                enqueue(i)
         pending = q.qsize()
         if pending == 0:
             try:
@@ -2389,14 +2776,18 @@ class Engine:
                 self._mark_prefetch_ready(ent, total)
 
         def worker(wid: int):
-            while not ent.stop.is_set() and not job_stopped() and (for_play or ent.kind == "prefetch"):
+            while (not ent.stop.is_set() and not job_stopped() and not abort_ev.is_set()
+                   and (for_play or ent.kind == "prefetch")):
                 if goal_reached():
                     mark_ready()
                     return
                 try:
-                    idx = q.get_nowait()
+                    idx = q.get(timeout=0.2)
                 except queue.Empty:
-                    return
+                    # 索引阶段队列空：等主线程放行视频帧数据分块；数据阶段队列空：任务结束
+                    if phase[0] == "data":
+                        return
+                    continue
                 if ent.ready[idx]:
                     continue
                 start = idx * chunk_size
@@ -2410,7 +2801,8 @@ class Engine:
                 ent.inflight[idx] = chunk_ev
                 try:
                     for attempt in range(3):
-                        if ent.stop.is_set() or job_stopped() or (not for_play and ent.kind != "prefetch"):
+                        if (ent.stop.is_set() or job_stopped() or abort_ev.is_set()
+                                or (not for_play and ent.kind != "prefetch")):
                             aborted = True
                             break
                         conn = None
@@ -2429,7 +2821,8 @@ class Engine:
                             got = 0
                             off = start
                             while got < want:
-                                if ent.stop.is_set() or job_stopped() or (not for_play and ent.kind != "prefetch"):
+                                if (ent.stop.is_set() or job_stopped() or abort_ev.is_set()
+                                        or (not for_play and ent.kind != "prefetch")):
                                     aborted = True
                                     break
                                 block = resp.read(min(STREAM_BLOCK, want - got))
@@ -2460,12 +2853,19 @@ class Engine:
                     ent.inflight.pop(idx, None)
                     chunk_ev.set()
                 if aborted:
+                    if abort_ev.is_set():
+                        return
                     if (for_play or ent.kind == "prefetch") and not ent.stop.is_set() and not job_stopped():
                         q.put(idx)
                         continue
                     return
                 if ok:
                     ent.mark_written(start, want)
+                    if idx in index_set:
+                        with idx_lock:
+                            index_pending.discard(idx)
+                            if not index_pending:
+                                index_ev.set()
                     now_m = time.time()
                     if now_m - ent.last_meta_save >= 5.0:
                         ent.last_meta_save = now_m
@@ -2486,10 +2886,28 @@ class Engine:
                     ent.failed_chunks += 1
                     failed_idx.append(idx)
                     log.warning("%s 分块 %d 失败 path=%s err=%s", tag, idx, path[-60:], last_err)
+                    if idx in index_set:
+                        with idx_lock:
+                            index_pending.discard(idx)
+                            index_failed.add(idx)
+                            if not index_pending:
+                                index_ev.set()
 
         threads = [threading.Thread(target=worker, args=(i,), name=f"pf-w{i}", daemon=True) for i in range(workers)]
         for t in threads:
             t.start()
+        if phase[0] == "index":
+            # 阶段一：等索引/头信息分块全部下载完成（成功或失败）后，才放行阶段二的视频帧数据
+            while (not index_ev.is_set() and not ent.stop.is_set() and not job_stopped()
+                   and (for_play or ent.kind == "prefetch")):
+                index_ev.wait(0.1)
+            if index_failed:
+                abort_ev.set()
+            elif (not ent.stop.is_set() and not job_stopped()
+                  and (for_play or ent.kind == "prefetch") and not abort_ev.is_set()):
+                for i in data_chunks:
+                    enqueue(i)
+            phase[0] = "data"
         for t in threads:
             t.join()
         try:
@@ -2497,6 +2915,30 @@ class Engine:
         except OSError:
             pass
         ent.last_access = time.time()
+        if index_failed and not job_stopped() and not self.shutting_down:
+            label = plan.get("label") or "索引/头信息"
+            log.warning("%s 索引阶段失败（%s）chunks=%s rel=%s",
+                        tag, label, sorted(index_failed)[:8], ent.rel_path)
+            ent.failed_reason = f"{label} 缓存失败"
+            if for_play:
+                with self.lock:
+                    if ent.status != "complete":
+                        ent.status = "complete" if ent.bytes_done >= total * 0.999 else "playing"
+                    ent.last_meta_save = time.time()
+                    ent.save_meta(ent.status == "complete")
+                self._release_trigger(trigger_key)
+                return "failed"
+            if ent.kind == "prefetch":
+                ent.status = "failed"
+                ent.last_meta_save = time.time()
+                try:
+                    ent.save_meta(False)
+                except Exception:  # noqa
+                    pass
+                with self.lock:
+                    self.backoff[key] = time.time() + RETRY_COOLDOWN_SEC
+            self._release_trigger(trigger_key)
+            return "failed"
         if for_play:
             with self.lock:
                 if ent.status != "complete":
@@ -2514,29 +2956,28 @@ class Engine:
             if goal_now > 0 and max_end > goal_now and ent.bytes_done >= goal_now:
                 # 已达成目标：把最后一个分块中超出目标的部分截断，避免多占磁盘
                 keep = min(max_end, goal_now)
-            # 保留文件末尾的索引分块（moov）：起播时播放器先取文件尾部，
-            # 若按目标截断掉，后续起播仍要回源取索引而卡顿
-            tail_from = max(0, (ent.n_chunks - TAIL_INDEX_CHUNKS) * chunk_size)
-            tail_end = 0
-            with ent.write_lock:
-                for s0, e0 in ent.written:
-                    if int(s0) >= tail_from:
-                        tail_end = max(tail_end, int(e0))
             if keep < total:
+                # 按目标截断，但索引/头信息所在分块必须完整保留：
+                # 起播时播放器先取这些位置，若按目标截掉，后续起播仍要回源取索引而卡顿
                 with ent.write_lock:
-                    segs = []
+                    segs: list[list[int]] = []
                     for s0, e0 in ent.written:
-                        s1, e1 = min(int(s0), keep), min(int(e0), keep)
-                        if e1 > s1:
-                            segs.append([s1, e1])
-                        elif int(s0) >= tail_from and int(e0) > int(s0):
-                            segs.append([int(s0), int(e0)])
-                    ent.written = segs
+                        a0, b0 = int(s0), int(e0)
+                        if a0 < keep:
+                            segs.append([a0, min(b0, keep)])
+                        lo = a0
+                        while lo < b0:
+                            ci = lo // chunk_size
+                            cend = min(b0, (ci + 1) * chunk_size)
+                            if ci in index_set:
+                                segs.append([lo, cend])
+                            lo = cend
+                    ent.written = _merge_intervals(segs)
                 ent.rebuild_ready()
                 # 已截断为目标大小（非完整文件）时不能标记为 complete
-                if ent.status == "complete":
+                if ent.status == "complete" and ent.bytes_done < total:
                     ent.status = "ready"
-            keep = max(keep, tail_end)
+                keep = max((int(e) for _s, e in ent.written), default=0)
             try:
                 if os.path.getsize(ent.data_path) > keep:
                     os.truncate(ent.data_path, keep)
