@@ -98,7 +98,7 @@
         <div class="hint">下一集取到该时长后停止并移出「正在拉取的任务」，缓存文件保留（0 = 拉满整集）</div>
       </div>
       <div class="field">
-        <label>并行缓存数量</label>
+        <label>手动预缓存并行数量</label>
         <input class="input" id="c-parallel" type="number" min="1" max="16" step="1">
         <div class="hint">1~16；选择文件夹时会拆分为多个文件同时缓存，重启后继续生效</div>
       </div>
@@ -170,7 +170,7 @@ function collectCache() {
       strm_refresh_minutes: numVal('#c-strm-refresh', 'STRM 索引刷新间隔'),
       trigger_percent: numVal('#c-trigger', '触发进度'),
       prefetch_minutes: numVal('#c-pf-min', '预取时长阈值'),
-      parallel_caches: numVal('#c-parallel', '并行缓存数量'),
+      parallel_caches: numVal('#c-parallel', '手动预缓存并行数量'),
       dir: $('#c-dir').value.trim(),
       strm_root: $('#c-strm').value.trim(),
       max_size_gb: numVal('#c-maxgb', '缓存上限'),

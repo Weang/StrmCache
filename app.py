@@ -419,7 +419,7 @@ def normalize_config(raw, old: dict | None = None) -> dict:
             pick("prefetch_minutes", old_c.get("prefetch_minutes", 3)), "预取停止时长", 0, 720
         ),
         "parallel_caches": _int_field(
-            pick("parallel_caches", old_c.get("parallel_caches", 2)), "并行缓存数量", 1, 16
+            pick("parallel_caches", old_c.get("parallel_caches", 2)), "手动预缓存并行数量", 1, 16
         ),
         "max_size_gb": _int_field(pick("max_size_gb", old_c["max_size_gb"]), "缓存上限", 1, 10000),
     }
