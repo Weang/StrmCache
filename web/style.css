@@ -14,6 +14,8 @@
 }
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
+/* 始终为纵向滚动条预留位置，避免长页面（如缓存与预取）与短页面（首页）的居中间距不一致 */
+html{scrollbar-gutter:stable}
 body{
   background:var(--bg); color:var(--text);
   font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
