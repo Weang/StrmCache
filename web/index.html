@@ -72,7 +72,7 @@
         <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr></tbody>
       </table>
     </div>
-    <p class="note">按「添加任务」分组显示，点击某个任务可查看组内每个 STRM 的缓存进度与速度；支持整个任务暂停、继续和取消；全部缓存完成后自动移出列表；任务会并行执行并在重启后续传；播放到未缓存完的文件时手动任务会显示「播放中暂停」并保留，文件交给播放拉取，播放结束后自动检查并继续未完成的缓存。</p>
+    <p class="note">按「添加任务」分组显示，点击某个任务可查看组内每个 STRM 的缓存进度与速度；支持整个任务暂停、继续和取消；全部缓存完成后自动移出列表；任务会并行执行并在重启后续传；播放到未缓存完的文件时手动任务会显示「播放中暂停」并保留，文件交给播放拉取，播放结束后自动检查并继续未完成的缓存；失败的任务可点击「重试失败项」或详情中的「重试」重新缓存；弹出框支持按 Esc 关闭。</p>
   </section>
 
   <section class="card hidden" id="pane-files" data-pane-content="files">
@@ -176,9 +176,10 @@
             <th style="width:180px">进度</th>
             <th style="width:100px">速度</th>
             <th style="width:82px">状态</th>
+            <th style="width:72px">操作</th>
           </tr>
         </thead>
-        <tbody id="batch-items"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+        <tbody id="batch-items"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -273,14 +274,15 @@ function manualSourceInfo(source) {
 function manualBatchActions(g) {
   const id = esc(g.id);
   const btn = (act, text) => `<button class="btn tiny ghost" data-batch-action="${act}" data-batch-id="${id}">${text}</button>`;
+  const retry = g.failed_count > 0 ? `${btn('retry_failed', '重试失败项')} ` : '';
   if (g.status === 'running' || g.status === 'queued') {
-    return `${btn('pause', '暂停')} ${btn('cancel', '取消')}`;
+    return `${retry}${btn('pause', '暂停')} ${btn('cancel', '取消')}`;
   }
   if (g.status === 'paused') {
-    if (g.pause_reason === 'playing') return `${btn('cancel', '取消')} ${btn('delete', '移除')}`;
-    return `${btn('resume', '继续')} ${btn('cancel', '取消')} ${btn('delete', '移除')}`;
+    if (g.pause_reason === 'playing') return `${retry}${btn('cancel', '取消')} ${btn('delete', '移除')}`;
+    return `${retry}${btn('resume', '继续')} ${btn('cancel', '取消')} ${btn('delete', '移除')}`;
   }
-  return btn('delete', '移除');
+  return `${retry}${btn('delete', '移除')}`;
 }
 
 function midPathHtml(rel) {
@@ -344,9 +346,10 @@ function renderManualBatchModal(d) {
       </td>
       <td>${sol}</td>
       <td>${manualBadge(it.status, it.pause_reason)}</td>
+      <td>${it.status === 'failed' ? `<button class="btn tiny ghost" data-retry-task="${esc(it.id)}">重试</button>` : '<span class="muted">-</span>'}</td>
     </tr>`;
   }).join('');
-  $('#batch-items').innerHTML = rows || '<tr><td colspan="5" class="empty">该任务下没有文件</td></tr>';
+  $('#batch-items').innerHTML = rows || '<tr><td colspan="6" class="empty">该任务下没有文件</td></tr>';
 }
 
 function renderManual(d) {
@@ -632,17 +635,28 @@ document.addEventListener('click', async (e) => {
       resume: 'manual_batch_resume',
       cancel: 'manual_batch_cancel',
       delete: 'manual_batch_delete',
+      retry_failed: 'manual_batch_retry',
     };
     try {
-      await api('/api/action', { method: 'POST', body: { action: actionMap[act], batch: bid } });
+      const res = await api('/api/action', { method: 'POST', body: { action: actionMap[act], batch: bid } });
       if (act === 'pause') toast('已暂停整个任务，已缓存数据保留', 'ok');
       else if (act === 'resume') toast('已继续整个任务，从已缓存位置续传', 'ok');
       else if (act === 'cancel') toast('已取消整个任务，已缓存数据保留', 'ok');
+      else if (act === 'retry_failed') toast(`已重新开始 ${(res.result && res.result.count) || 0} 个失败任务`, 'ok');
       if (act === 'delete' && MANUAL_OPEN_BATCH === bid) {
         MANUAL_OPEN_BATCH = null;
         MANUAL_OPEN_LAST = null;
         $('#manual-batch-modal').classList.add('hidden');
       }
+      await loadOverview();
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
+  const retryTaskBtn = e.target.closest('[data-retry-task]');
+  if (retryTaskBtn) {
+    try {
+      await api('/api/action', { method: 'POST', body: { action: 'manual_retry', id: retryTaskBtn.dataset.retryTask } });
+      toast('已重新开始该失败任务，从已缓存位置续传', 'ok');
       await loadOverview();
     } catch (err) { toast(err.message, 'err'); }
     return;
@@ -745,6 +759,32 @@ document.addEventListener('click', async (e) => {
       toast(`缓存已清空（${d.result.removed_files} 个文件）`, 'ok');
       await loadOverview();
     } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
+});
+
+// 所有弹出框支持 Esc 关闭（批量详情优先，其次文件夹视图、手动预缓存目录选择）
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || e.defaultPrevented) return;
+  const batch = $('#manual-batch-modal');
+  if (batch && !batch.classList.contains('hidden')) {
+    e.preventDefault();
+    MANUAL_OPEN_BATCH = null;
+    MANUAL_OPEN_LAST = null;
+    batch.classList.add('hidden');
+    return;
+  }
+  const folder = $('#folder-modal');
+  if (folder && !folder.classList.contains('hidden')) {
+    e.preventDefault();
+    FOLDER_OPEN = false;
+    folder.classList.add('hidden');
+    return;
+  }
+  const manual = $('#manual-modal');
+  if (manual && !manual.classList.contains('hidden')) {
+    e.preventDefault();
+    manual.classList.add('hidden');
     return;
   }
 });

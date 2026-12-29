@@ -697,11 +697,17 @@ def _mkv_duration(buf: bytes) -> float:
                     res["dur"] = struct.unpack(">d", raw)[0]
                 if res["dur"] > 0:
                     return True
-            elif eid in (0x18538067, 0x1549A966) and depth < 4 and not unknown:
+            elif eid == 0x1549A966 and depth < 4 and not unknown:
+                # Info：解析其中的 TimestampScale / Duration
                 if walk(p, child_end, depth + 1):
                     return True
-            elif eid == 0x18538067 and unknown and depth < 4:
-                if walk(p, end, depth + 1):
+            elif eid == 0x18538067 and depth < 4:
+                # Segment 大小未知（全 1）或为占位 0：直接遍历到缓冲区末尾，
+                # 兼容部分封装器把 Segment 写成 0 但 Info/Tracks 仍紧随其后的文件
+                if unknown or sz == 0:
+                    if walk(p, end, depth + 1):
+                        return True
+                elif walk(p, child_end, depth + 1):
                     return True
             if eid == 0x1F43B675:  # Cluster: no more metadata after this
                 return False
@@ -713,6 +719,110 @@ def _mkv_duration(buf: bytes) -> float:
     if d <= 0:
         return 0.0
     sec = d * res["scale"] / 1e9
+    return sec if 0.5 <= sec <= 86400 else 0.0
+
+
+def _mkv_cluster_end_ms(buf: bytes, tc: int, data_start: int, csize: int) -> int:
+    """估算一个 Cluster 内最后一个 Block 的时间戳（毫秒）；兼容被截断的末尾簇。"""
+    max_ts = tc
+    limit = min(len(buf), data_start + csize) if csize and csize > 0 else len(buf)
+
+    def parse_block(p: int, blen: int):
+        nonlocal max_ts
+        if blen < 4 or p + 4 > limit:
+            return
+        try:
+            _track, tl = _ebml_vint(buf, p, False)
+        except ValueError:
+            return
+        if tl <= 0 or p + tl + 2 > limit:
+            return
+        rel = int.from_bytes(buf[p + tl:p + tl + 2], "big", signed=True)
+        ts = tc + rel
+        if ts > max_ts:
+            max_ts = ts
+
+    q = data_start
+    for _ in range(20000):
+        if q + 2 > limit:
+            break
+        try:
+            eid, hlen, sz = _ebml_header_at(buf, q)
+        except ValueError:
+            break
+        if sz is None or sz < 0:
+            break
+        p = q + hlen
+        dend = min(limit, p + sz)
+        if eid == 0xA3:  # SimpleBlock
+            parse_block(p, sz)
+        elif eid == 0xA0:  # BlockGroup -> Block + BlockDuration
+            r = p
+            while r + 2 <= dend:
+                try:
+                    cid, ch, cs = _ebml_header_at(buf, r)
+                except ValueError:
+                    break
+                if cid == 0xA1:
+                    parse_block(r + ch, cs)
+                r += ch + cs
+        q = q + hlen + sz
+        if q <= p:
+            break
+    return max_ts
+
+
+def _mkv_tail_duration(target: str, path: str, total: int) -> float:
+    """Info/Duration 缺失或为 0 时的兜底：扫描文件尾部 Cluster 时间戳估算视频时长。"""
+    if total <= 0:
+        return 0.0
+    scan_len = min(total, 4 * 1024 * 1024)
+    start = total - scan_len
+    buf = fetch_range(target, path, start, total - 1)
+    if len(buf) < 16:
+        return 0.0
+    clusters = []
+    pos = len(buf)
+    for _ in range(16):
+        i = buf.rfind(b"\x1f\x43\xb6\x75", 0, pos)
+        if i < 0:
+            break
+        pos = i
+        if i + 8 > len(buf):
+            continue
+        try:
+            eid, hlen, csize = _ebml_header_at(buf, i)
+        except ValueError:
+            continue
+        if eid != 0x1F43B675 or csize is None:
+            continue
+        p = i + hlen
+        if p + 2 > len(buf):
+            continue
+        try:
+            cid, chlen, csz = _ebml_header_at(buf, p)
+        except ValueError:
+            continue
+        # Cluster 首个子元素必须是 Timecode（0xE7），用于过滤块数据里的偶然字节匹配
+        if cid != 0xE7 or not (1 <= csz <= 8) or p + chlen + csz > len(buf):
+            continue
+        tc = int.from_bytes(buf[p + chlen:p + chlen + csz], "big")
+        if not (0 <= tc <= 7 * 86400 * 1000):
+            continue
+        clusters.append((i, tc, p + chlen + csz, csize))
+        if len(clusters) >= 6:
+            break
+    if not clusters:
+        return 0.0
+    clusters.sort(key=lambda x: x[0])
+    _i, last_tc, data_start, csize = clusters[-1]
+    end_ms = _mkv_cluster_end_ms(buf, last_tc, data_start, csize)
+    diffs = [clusters[j + 1][1] - clusters[j][1]
+             for j in range(len(clusters) - 1) if clusters[j + 1][1] > clusters[j][1]]
+    step = sorted(diffs)[len(diffs) // 2] if diffs else 0
+    # 最后一个块时间戳通常还差最后的帧时长；用相邻簇间隔（上限 5 秒）补齐
+    end_ms += min(step, 5000) if step > 0 else 1000
+    sec = end_ms / 1000.0
     return sec if 0.5 <= sec <= 86400 else 0.0
 
 
@@ -780,6 +890,9 @@ def probe_duration(target: str, path: str, total: int) -> float:
         if dur <= 0 and total > head_len:
             more = fetch_range(target, path, head_len, min(total - 1, head_len + 768 * 1024 - 1))
             dur = _mkv_duration(head + more)
+        if dur <= 0:
+            # 部分 MKV 的 Info/Duration 为 0 或缺失（如 mkvmerge 流式封装），用尾部簇时间戳兜底
+            dur = _mkv_tail_duration(target, path, total)
         return dur
     if len(head) >= 12 and head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip"):
         dur = _mp4_mvhd_duration(head)
@@ -971,7 +1084,8 @@ def _locate_mkv_index(target: str, path: str, total: int, chunk_size: int):
     if eid != 0x18538067:
         return None
     seg_data = pos + hlen
-    seg_end = min(total, seg_data + seg_sz) if seg_sz is not None else total
+    # Segment 大小未知（None）或占位 0 时都按文件剩余部分处理
+    seg_end = min(total, seg_data + seg_sz) if seg_sz else total
     seeks: dict[int, int] = {}
     cur = seg_data
     cues_at = None
@@ -3981,6 +4095,51 @@ class Engine:
             self._schedule_manual_tasks()
         return pub
 
+    @staticmethod
+    def _reset_failed_task_locked(task: dict):
+        """把失败任务重置为排队状态，保留已缓存数据以便从断点续传。"""
+        task["status"] = "queued"
+        task["error"] = ""
+        task["pause_reason"] = ""
+        task["_paused"] = False
+        task["_run_id"] = None  # 使旧线程结果失效
+        task["_stop"] = threading.Event()
+        task["updated"] = time.time()
+
+    def retry_manual_job(self, task_id: str) -> dict:
+        with self.jobs_lock:
+            task = next((t for t in self.manual_tasks if t.get("id") == task_id), None)
+            if task is None:
+                raise ConfigError("任务不存在")
+            if task.get("status") != "failed":
+                raise ConfigError("仅可重试失败的任务")
+            self._reset_failed_task_locked(task)
+            self._save_jobs_locked()
+            running = bool(task.get("_running"))
+            pub = self._task_public(task)
+        if not running:
+            self._schedule_manual_tasks()
+        return pub
+
+    def retry_manual_batch(self, batch_id: str) -> dict:
+        if not batch_id:
+            raise ConfigError("任务不存在")
+        count = 0
+        with self.jobs_lock:
+            tasks = self._batch_tasks_locked(batch_id)
+            if not tasks:
+                raise ConfigError("任务不存在")
+            for t in tasks:
+                if t.get("status") != "failed":
+                    continue
+                self._reset_failed_task_locked(t)
+                count += 1
+            if not count:
+                raise ConfigError("没有失败的任务")
+            self._save_jobs_locked()
+        self._schedule_manual_tasks()
+        return {"batch": batch_id, "count": count}
+
     def delete_manual_job(self, task_id: str) -> dict:
         with self.jobs_lock:
             task = next((t for t in self.manual_tasks if t.get("id") == task_id), None)
@@ -5670,12 +5829,16 @@ class AdminHandler(BaseHTTPRequestHandler):
                 res = hub.engine.pause_manual_job(str((body or {}).get("id") or ""))
             elif action == "manual_resume":
                 res = hub.engine.resume_manual_job(str((body or {}).get("id") or ""))
+            elif action == "manual_retry":
+                res = hub.engine.retry_manual_job(str((body or {}).get("id") or ""))
             elif action == "manual_delete":
                 res = hub.engine.delete_manual_job(str((body or {}).get("id") or ""))
             elif action == "manual_batch_pause":
                 res = hub.engine.pause_manual_batch(str((body or {}).get("batch") or ""))
             elif action == "manual_batch_resume":
                 res = hub.engine.resume_manual_batch(str((body or {}).get("batch") or ""))
+            elif action == "manual_batch_retry":
+                res = hub.engine.retry_manual_batch(str((body or {}).get("batch") or ""))
             elif action == "manual_batch_cancel":
                 res = hub.engine.cancel_manual_batch(str((body or {}).get("batch") or ""))
             elif action == "manual_batch_delete":
