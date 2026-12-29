@@ -1,21 +1,29 @@
 services:
   strmcache:
     build: .
-    image: strmcache:latest
-    container_name: StrmCache
+    image: ${IMAGE_NAME:-strmcache:latest}
+    container_name: ${CONTAINER_NAME:-StrmCache}
     restart: unless-stopped
-    network_mode: host
+    # 使用桥接网络并显式发布端口，飞牛 Docker 界面才能显示「快捷端口入口」；
+    # 如后续新增路由/反代监听端口，需要在这里补充对应端口映射并重建容器
+    ports:
+      - "5210:5210"   # 管理界面
+      - "5302:5302"   # STRM 路由转发（Litepan）
+      - "5303:5303"   # 媒体库反向代理（飞牛影视）
     environment:
       TZ: Asia/Shanghai
       CONFIG_PATH: /app/config/config.json
+      DATA_DIR: /app/data
       WEB_DIR: /app/web
       ADMIN_PORT: "5210"
       STRM_ROOT: /strm
-      ALLOWED_CACHE_ROOTS: "${CACHE_ROOT:-/vol2}"
+      ALLOWED_CACHE_ROOTS: "${CACHE_ROOT:-/vol00/CACHE_DISK}:/vol2"
     volumes:
       - ./config:/app/config
+      - ./data:/app/data
       - ${STRM_DIR:-/vol1/1000/Strm}:/strm:ro
-      - ${CACHE_ROOT:-/vol2}:${CACHE_ROOT:-/vol2}
+      - ${CACHE_ROOT:-/vol00/CACHE_DISK}:${CACHE_ROOT:-/vol00/CACHE_DISK}
+      - /vol2:/vol2
     logging:
       driver: json-file
       options:

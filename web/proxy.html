@@ -47,20 +47,45 @@
             <th>监听端口</th>
             <th>媒体库地址</th>
             <th class="w-kind">类型</th>
-            <th class="w-sw" style="text-align:center">播放缓存</th>
             <th>操作</th>
           </tr>
         </thead>
         <tbody id="proxy-body"></tbody>
       </table>
     </div>
-    <p class="note">
-      本模块是 <b>媒体库反向代理</b>：填写监听端口与媒体库地址（协议 + IP + 端口，通常是 Emby / Jellyfin / 飞牛影视 的 HTTP 端口），
-      再把客户端里的媒体服务器地址改为 <code>http://本机IP:监听端口</code> 即可，无需修改媒体库本身。
-      播放时，代理会通过媒体库接口把 <code>/emby/Videos/{id}/stream</code> 等播放流解析回底层 STRM 播放地址，复用 STRM 路由的缓存与下一集预取（与直连 STRM 共用同一份缓存与 key）；
-      同时读取客户端上报的真实播放进度（<code>Sessions/Playing/Progress</code> 的 <code>PositionTicks</code>）来触发预取，避免播放器缓冲/预读带偏进度。
-      需要先在 <a href="/routes">「路由转发」</a> 中至少有一条启用并开启「播放缓存」的 STRM 路由。保存时会校验端口范围、与管理端口 <code>5210</code> 是否冲突、以及是否与其他路由或反代重复。
-    </p>
+    <div class="guide">
+      <p><b>这是干什么用的？</b> 从「剧集 / 海报墙」点开一集时，播放器拿到的是媒体库转出来的播放地址，不会主动经过 STRM 路由的 <code>5302</code> 端口，所以之前直接打开 STRM 缓存过的视频，从剧集入口打开却用不上缓存。这一页让 StrmCache 顶在媒体库前面：把播放器的媒体库地址改成 StrmCache 的端口，播放流就会先过一遍缓存，<b>和直接打开 STRM 共用同一份缓存</b>，预览进度到 80% 同样会预加载下一集。媒体库本身不用做任何改动。</p>
+
+      <h3>以飞牛影视为例，这一页怎么填</h3>
+      <div class="example">
+        <table>
+          <tr><td>名称</td><td><code>飞牛影视</code>（自己起个好认的名字）</td></tr>
+          <tr><td>监听端口</td><td><code>5303</code>（给播放器填的新媒体库端口）</td></tr>
+          <tr><td>媒体库地址</td><td><code>http://192.168.1.1:5666</code>（飞牛影视实际运行的地址和 HTTP 端口）</td></tr>
+          <tr><td>类型</td><td><b>飞牛影视</b>（Emby 选 Emby，Jellyfin 选 Jellyfin）</td></tr>
+          <tr><td>启用</td><td><b>开启</b>（添加的反代默认就会走播放缓存与下一集预取）</td></tr>
+        </table>
+      </div>
+
+      <h3>设置步骤</h3>
+      <ol>
+        <li>先在 <a href="/routes">「路由转发」</a> 配好 LitePan（如 <code>5302</code> → <code>http://192.168.1.1:5211</code>）并保存。</li>
+        <li>回到本页按上表填好飞牛影视并点「保存并应用」；可先点右侧「测试」，提示「媒体库可达」就说明连得上。</li>
+        <li><b>在播放器里改服务器地址</b>：把网易爆米花 / 飞牛 App / Infuse 中已添加的媒体库地址，从 <code>http://192.168.1.1:5666</code> 改成 <code>http://192.168.1.1:5303</code>，账号密码不变。</li>
+        <li>进入剧集页播放任意一集，首页「正在拉取的任务」出现该视频即表示走通；再直接打开同一集的 STRM 文件或刷新剧集页，就能命中已有缓存。</li>
+      </ol>
+
+      <div class="tips">
+        <h3>注意项</h3>
+        <ul>
+          <li><b>「媒体库地址」填飞牛原来的端口</b>（如 <code>5666</code>），<code>5303</code> 是给播放器填的新地址，两者不要填反。</li>
+          <li><b>要改的是播放器里的服务器地址</b>，不是改飞牛影视本身；播放器如果还连着 <code>5666</code>，流量就不经过 StrmCache，也不会产生缓存和下一集预取。</li>
+          <li><b>类型必须选对</b>：飞牛影视选「飞牛影视」，Emby / Jellyfin 选各自类型，选错会识别不出播放流、无法缓存。本页依赖 <a href="/routes">「路由转发」</a> 中至少一条已启用的 STRM 路由，用来把播放流对应回 STRM 路径。</li>
+          <li><b>容器里不要写 <code>127.0.0.1</code></b> 指向宿主机上的飞牛影视，应写宿主机局域网 IP（如 <code>192.168.1.1</code>）；新增监听端口需在 <code>docker-compose.yml</code> 的 <code>ports</code> 中发布并重建容器。</li>
+          <li>端口不能与管理端口 <code>5210</code>、其他路由或反代重复；飞牛影视里本地磁盘的普通视频（非 STRM）会带着认证信息原样透传，不会写入缓存。</li>
+        </ul>
+      </div>
+    </div>
   </section>
 </main>
 
@@ -83,7 +108,6 @@ function proxyRowHtml(p) {
     <td class="w-num"><input class="cell-input num" data-f="listen" type="number" min="1024" max="65535" value="${esc(p.listen)}" placeholder="5303"></td>
     <td><input class="cell-input wide" data-f="target" value="${esc(p.target)}" placeholder="http://192.168.1.10:8096"></td>
     <td class="w-kind"><select class="cell-input" data-f="kind">${kindOptions(p.kind || 'emby')}</select></td>
-    <td class="w-sw"><label class="switch"><input type="checkbox" data-f="cache_play" ${p.cache_play ? 'checked' : ''}><span></span></label></td>
     <td class="w-act"><div class="row-actions"><button class="btn tiny ghost" data-act="test">测试</button><button class="btn tiny danger" data-act="del">删除</button></div></td>
   </tr>`;
 }
@@ -91,7 +115,7 @@ function proxyRowHtml(p) {
 function renderProxies(proxies) {
   const body = $('#proxy-body');
   if (!proxies.length) {
-    body.innerHTML = '<tr><td colspan="7" class="empty">还没有媒体库反向代理，点击右上角「添加反代」</td></tr>';
+    body.innerHTML = '<tr><td colspan="6" class="empty">还没有媒体库反向代理，点击右上角「添加反代」</td></tr>';
     return;
   }
   body.innerHTML = proxies.map(proxyRowHtml).join('');
@@ -120,7 +144,6 @@ function collectProxies() {
       listen,
       target,
       kind: get('kind').value,
-      cache_play: get('cache_play').checked,
       enabled: get('enabled').checked,
     };
   }).filter(Boolean);
@@ -160,7 +183,7 @@ document.addEventListener('click', (e) => {
     let nextPort = 5303;
     while (usedPorts.includes(nextPort) || routePorts.includes(nextPort) || nextPort === META.admin_port) nextPort++;
     body.insertAdjacentHTML('beforeend', proxyRowHtml({
-      name: '新媒体库', listen: nextPort, target: 'http://127.0.0.1:8096', kind: 'emby', cache_play: true, enabled: true,
+      name: '新媒体库', listen: nextPort, target: 'http://127.0.0.1:8096', kind: 'emby', enabled: true,
     }));
     markDirty();
     const last = body.lastElementChild;

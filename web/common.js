@@ -53,6 +53,14 @@ function fmtGB(bytes) {
   if (gb >= 10) return gb.toFixed(1) + ' GB';
   return gb.toFixed(2) + ' GB';
 }
+function fmtBytes(bytes) {
+  if (bytes == null) return '-';
+  const b = Number(bytes) || 0;
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  if (b >= 1024) return (b / 1024).toFixed(0) + ' KB';
+  return b + ' B';
+}
 function fmtTime(ts) {
   if (!ts) return '-';
   const d = new Date(ts * 1000), now = new Date();

@@ -46,20 +46,44 @@
             <th>名称</th>
             <th>监听端口</th>
             <th>目标地址</th>
-            <th class="w-sw" style="text-align:center">播放缓存</th>
             <th>操作</th>
           </tr>
         </thead>
         <tbody id="routes-body"></tbody>
       </table>
     </div>
-    <p class="note">
-      本模块只负责 <b>STRM 路由转发</b>：每条路由填写监听端口与目标地址（协议 + IP + 端口），路径前缀固定为 <code>/</code>（整站转发），
-      用于转发 STRM 文件指向的网盘/直链服务（如 OpenList、LitePan 等）。
-      保存时会校验：端口需在 1024–65535 之间、不能与管理端口 <code>5210</code> 冲突、不能与其他路由或「媒体库反代」重复、且不能被其他程序占用。
-      勾选「播放缓存」后，命中 <code>播放路径前缀</code>（默认 <code>/api/strm/play/</code>）的请求会进入播放缓存与下一集预取。
-      Emby / Jellyfin / 飞牛影视 等媒体库请到 <a href="/proxy">「媒体库反代」</a> 中单独配置。
-    </p>
+    <div class="guide">
+      <p><b>这是干什么用的？</b> 简单说，就是给 STRM 里的播放地址「换个门牌号」。LitePan 生成的 STRM 文件里写的是 LitePan 自己的播放地址；把地址换成 StrmCache 的端口后，播放器拿视频时就会先经过 StrmCache——已经有缓存的分块直接从本地秒开，没有的再向 LitePan 拉取并顺手存下来，看到 80% 还会自动预加载下一集。</p>
+
+      <h3>以 LitePan（爆米花）为例，这一页怎么填</h3>
+      <div class="example">
+        <table>
+          <tr><td>名称</td><td><code>LitePan</code>（自己起个好认的名字）</td></tr>
+          <tr><td>监听端口</td><td><code>5302</code>（StrmCache 对外提供的新端口）</td></tr>
+          <tr><td>目标地址</td><td><code>http://192.168.1.1:5211</code>（LitePan 实际运行的地址和端口）</td></tr>
+          <tr><td>启用</td><td><b>开启</b>（添加的路由默认就会走播放缓存与下一集预取）</td></tr>
+        </table>
+      </div>
+
+      <h3>设置步骤</h3>
+      <ol>
+        <li>按上表填好，点右上角「保存并应用」；可先点右侧「测试」，提示「目标可达」就说明 StrmCache 能连上 LitePan。</li>
+        <li>到 LitePan 里找到 STRM 生成/播放地址设置，把 STRM 中的播放地址前缀改成 <code>http://StrmCache所在IP:5302</code>。例如原来写入 STRM 的是 <code>http://192.168.1.1:5211/api/strm/play/...</code>，改成 <code>http://192.168.1.1:5302/api/strm/play/...</code>（后面的路径不要动）。</li>
+        <li><b>重新生成并同步 STRM 文件</b>，让爆米花等播放器用新 STRM 打开视频。此时首页「正在拉取的任务」会出现正在播放的文件，说明已经走通；再次打开已缓存过的同一集就能命中本地缓存。</li>
+        <li>如果你是从「剧集 / 海报墙」入口播放（而不是直接点 STRM 文件），还需要配置 <a href="/proxy">「媒体库反代」</a>，这一页只管 STRM 直链。</li>
+      </ol>
+
+      <div class="tips">
+        <h3>注意项</h3>
+        <ul>
+          <li><b>目标地址填 LitePan 的原始端口</b>（如 <code>5211</code>），不要填 <code>5302</code>：<code>5302</code> 是 StrmCache 自己监听的端口，填反了会自己连自己。</li>
+          <li><b>容器里不要写 <code>127.0.0.1</code></b> 指向宿主机服务：在 Docker 中 <code>127.0.0.1</code> 指的是容器本身，应写宿主机局域网 IP（如 <code>192.168.1.1</code>），用「测试」按钮确认可达。</li>
+          <li><b>STRM 里写的是旧地址就不会走缓存</b>：改完本页必须重新生成/同步 STRM 文件，播放器仍用旧 STRM 的话请求还是直连 LitePan。</li>
+          <li>Docker 桥接模式下如果新增了监听端口，还要在 <code>docker-compose.yml</code> 的 <code>ports</code> 中发布该端口并重建容器，否则局域网其他设备连不上。</li>
+          <li>端口不能与管理端口 <code>5210</code>、其他路由或「媒体库反代」重复；本模块为整站转发（路径前缀固定 <code>/</code>），添加的路由默认参与播放缓存，是否写入缓存由「缓存与预取」里的「播放路径前缀」（默认 <code>/api/strm/play/</code>）判定，LitePan 的播放地址可直接命中。</li>
+        </ul>
+      </div>
+    </div>
   </section>
 </main>
 
@@ -73,14 +97,13 @@ function routeRowHtml(r) {
     <td><input class="cell-input" data-f="name" value="${esc(r.name)}" placeholder="名称"></td>
     <td class="w-num"><input class="cell-input num" data-f="listen" type="number" min="1024" max="65535" value="${esc(r.listen)}" placeholder="5302"></td>
     <td><input class="cell-input wide" data-f="target" value="${esc(r.target)}" placeholder="http://127.0.0.1:5244"></td>
-    <td class="w-sw"><label class="switch"><input type="checkbox" data-f="cache_play" ${r.cache_play ? 'checked' : ''}><span></span></label></td>
     <td class="w-act"><div class="row-actions"><button class="btn tiny ghost" data-act="test">测试</button><button class="btn tiny danger" data-act="del">删除</button></div></td>
   </tr>`;
 }
 function renderRoutes(routes) {
   const body = $('#routes-body');
   if (!routes.length) {
-    body.innerHTML = '<tr><td colspan="6" class="empty">还没有转发路由，点击右上角「添加路由」</td></tr>';
+    body.innerHTML = '<tr><td colspan="5" class="empty">还没有转发路由，点击右上角「添加路由」</td></tr>';
     return;
   }
   body.innerHTML = routes.map(routeRowHtml).join('');
@@ -106,7 +129,6 @@ function collectRoutes() {
       name,
       listen,
       target: (get('target').value || '').trim(),
-      cache_play: get('cache_play').checked,
       enabled: get('enabled').checked,
     };
   }).filter(Boolean);
@@ -146,7 +168,7 @@ document.addEventListener('click', (e) => {
     let nextPort = 5302;
     while (usedPorts.includes(nextPort) || proxyPorts.includes(nextPort) || nextPort === META.admin_port) nextPort++;
     body.insertAdjacentHTML('beforeend', routeRowHtml({
-      name: '新服务', listen: nextPort, target: 'http://127.0.0.1:8080', cache_play: false, enabled: true,
+      name: '新服务', listen: nextPort, target: 'http://127.0.0.1:8080', enabled: true,
     }));
     markDirty();
     const last = body.lastElementChild;

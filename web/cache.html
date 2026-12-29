@@ -38,7 +38,7 @@
   <section class="card group" id="group-cache" data-dirty>
     <div class="card-head">
       <h2>播放缓存</h2>
-      <span class="muted" style="font-size:12px">按播放器请求被动缓存已拿到的数据，不额外占用播放请求资源</span>
+      <span class="muted" style="font-size:12px">按播放器请求被动缓存，不额外占用播放请求资源</span>
     </div>
     <div class="form-grid">
       <div class="field">
@@ -56,71 +56,107 @@
       <div class="field">
         <label>缓存上限（GB）</label>
         <input class="input" id="c-maxgb" type="number" min="1" max="10000" step="1">
-        <div class="hint">缓存满后只淘汰最早访问过的条目（LRU）</div>
+        <div class="hint">超过上限时按最早访问顺序（LRU）淘汰，或由用户手动清空</div>
       </div>
+    </div>
+  </section>
+
+  <section class="card group" id="group-storage" data-dirty>
+    <div class="card-head">
+      <h2>存储与 STRM 索引</h2>
+      <span class="muted" style="font-size:12px">缓存文件夹只放视频文件，JSON 元数据保存在应用 data 目录</span>
+    </div>
+    <div class="form-grid">
       <div class="field span2">
         <label>缓存目录（可写）</label>
-        <input class="input" id="c-dir" type="text" spellcheck="false" placeholder="/vol2/StrmCache">
+        <input class="input" id="c-dir" type="text" spellcheck="false" placeholder="/vol00/CACHE_DISK/StrmCache">
         <div class="hint" id="dir-hint">更改目录不会移动旧文件；缓存按 STRM 目录结构保存为实际视频路径与文件名。</div>
       </div>
       <div class="field">
-        <label>STRM 索引目录</label>
-        <div style="display:flex; gap:6px">
-          <input class="input" id="c-strm" type="text" spellcheck="false" placeholder="/strm" style="flex:1; min-width:0">
-          <button type="button" class="btn small" id="btn-pick-strm">选择文件夹</button>
+        <label>STRM 索引定时刷新</label>
+        <div class="setting-line">
+          <label class="switch"><input type="checkbox" id="c-strm-auto"><span></span></label>
+          <div><div class="txt">每 5 分钟自动重建</div><div class="desc">关闭后仅在启动时和手动重建时刷新</div></div>
         </div>
-        <div class="hint">用于定位「下一集」以及生成缓存文件的真实路径，只读挂载即可</div>
+      </div>
+      <div class="field span3">
+        <label>STRM 索引目录</label>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <input class="input" id="c-strm" type="text" spellcheck="false" placeholder="/strm" style="flex:1; min-width:180px">
+          <button type="button" class="btn" id="btn-pick-strm">选择文件夹</button>
+          <button type="button" class="btn ghost" id="btn-refresh-strm">重建 STRM 索引</button>
+        </div>
+        <div class="hint">用于定位「下一集」以及生成缓存文件的真实路径，只读挂载即可；修改目录后保存，或点击「重建 STRM 索引」立即重新扫描</div>
       </div>
     </div>
   </section>
 
   <section class="card group" id="group-prefetch" data-dirty>
     <div class="card-head">
-      <h2>预取</h2>
-      <span class="muted" style="font-size:12px">到达触发进度后预取下一集，取到设定的时长阈值即停止并移出预缓存列表</span>
+      <h2>下一集预取</h2>
+      <span class="muted" style="font-size:12px">按 StrmCache 实际拉取进度触发，预取到阈值后暂停等待播放</span>
     </div>
     <div class="form-grid">
       <div class="field">
-        <label>预取机制</label>
+        <label>预取开关</label>
         <div class="setting-line">
           <label class="switch"><input type="checkbox" id="c-prefetch"><span></span></label>
-          <div><div class="txt">触发后预取下一集</div><div class="desc">按 STRM 目录顺序查找同目录/下一季的下一集</div></div>
+          <div><div class="txt">触发后预取下一集</div><div class="desc">按 STRM 目录顺序查找同目录/下一季</div></div>
         </div>
       </div>
       <div class="field">
         <label>触发进度（%）</label>
         <input class="input" id="c-trigger" type="number" min="10" max="100" step="1">
-        <div class="hint">按 1x 播放时间估算，当前集看到该进度左右时开始预取下一集</div>
+        <div class="hint">当前集从 StrmCache 拉取到该百分比时开始预取下一集（播放或缓冲均计入）</div>
       </div>
       <div class="field">
         <label>预取时长阈值（分钟）</label>
         <input class="input" id="c-pf-min" type="number" min="0" max="720" step="1">
-        <div class="hint">预取下一集取到这么多分钟后停止并移出预缓存列表（0 = 不限制）</div>
+        <div class="hint">下一集取到该时长后显示为「暂停」，开始播放时转为「活跃」（0 = 不限制）</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card group" id="group-manual" data-dirty>
+    <div class="card-head">
+      <h2>手动预缓存</h2>
+      <span class="muted" style="font-size:12px">控制首页手动预缓存任务的并发数</span>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label>并行缓存数量</label>
+        <input class="input" id="c-parallel" type="number" min="1" max="16" step="1">
+        <div class="hint">1~16；选择文件夹时会拆分为多个文件同时缓存，重启后继续生效</div>
+      </div>
+      <div class="field span2" style="justify-content:flex-end">
+        <p class="note" style="margin:0">
+          手动预缓存按文件逐个显示，缓存到全部 / 指定百分比 / 指定分钟；已缓存数据与任务进度均持久化，重启后续传。
+        </p>
       </div>
     </div>
   </section>
 
   <p class="note">
-    正在播放的视频不列入「预缓存」实时列表，也不额外发起请求：只根据播放器的请求被动缓存已拿到的数据。到达触发进度后预取的下一集，在取到设定的「预取时长」阈值后即停止预取并移出预缓存列表；缓存文件按 STRM 目录的相对路径保存为实际视频文件名（例如 <code>影视库/剧集/谷雨/S01E01.mkv</code>），只有缓存总大小超过上限时按最早访问顺序（LRU）淘汰，或由用户手动清空。
+    首页「正在拉取的任务」统一显示播放拉取与下一集预取：当前文件拉取到「触发进度」即开始预取下一集，拉取到 100% 后移出列表；下一集达到「预取时长阈值」后暂停，开始播放时重新活跃。缓存文件按 STRM 相对路径保存为实际视频文件名（如 <code>影视库/剧集/谷雨/S01E01.mkv</code>），缓存目录内不保存 JSON；手动删除文件后，再次播放或预取会作为新任务重新拉取。
   </p>
 </main>
 
 <div id="toast" class="toast"></div>
 
 <div id="dir-modal" class="overlay hidden">
-  <div class="login-card" style="max-width:560px">
+  <div class="login-card pick-card">
     <div class="login-title">选择 STRM 索引目录</div>
-    <p>浏览服务器上的文件夹，选中后点击「选择当前目录」。</p>
-    <div style="display:flex; gap:6px">
+    <p>浏览服务器上的文件夹，进入目标目录后点击「选择当前目录」。</p>
+    <div class="pick-pathbar">
       <input id="dir-path" type="text" spellcheck="false" placeholder="输入绝对路径，例如 /strm" style="flex:1; min-width:0">
-      <button type="button" class="btn small" id="dir-go">前往</button>
+      <button type="button" class="btn" id="dir-go">前往</button>
     </div>
-    <div id="dir-roots" style="display:flex; gap:6px; flex-wrap:wrap"></div>
-    <div id="dir-list" style="max-height:280px; overflow:auto; border:1px solid var(--border); border-radius:9px; padding:6px; background:var(--input); min-height:80px"></div>
+    <div id="dir-roots" style="display:flex; gap:8px; flex-wrap:wrap"></div>
+    <div id="dir-list" class="pick-list"></div>
     <div id="dir-msg" class="login-err"></div>
-    <div style="display:flex; justify-content:flex-end; gap:8px">
-      <button type="button" class="btn small ghost" id="dir-cancel">取消</button>
-      <button type="button" class="btn small primary" id="dir-select">选择当前目录</button>
+    <div style="display:flex; justify-content:flex-end; gap:10px">
+      <button type="button" class="btn ghost" id="dir-cancel">取消</button>
+      <button type="button" class="btn primary" id="dir-select">选择当前目录</button>
     </div>
   </div>
 </div>
@@ -133,15 +169,17 @@ function renderConfigForm(cfg) {
   const c = cfg.cache;
   $('#c-enabled').checked = !!c.enabled;
   $('#c-prefetch').checked = !!c.prefetch_next;
+  $('#c-strm-auto').checked = c.strm_auto_refresh == null ? true : !!c.strm_auto_refresh;
   setVal('#c-trigger', c.trigger_percent);
   setVal('#c-pf-min', c.prefetch_minutes == null ? 3 : c.prefetch_minutes);
+  setVal('#c-parallel', c.parallel_caches == null ? 2 : c.parallel_caches);
   setVal('#c-dir', c.dir);
   setVal('#c-strm', c.strm_root);
   setVal('#c-maxgb', c.max_size_gb);
   setVal('#c-playprefix', c.play_prefix);
-  const roots = (META.allowed_cache_roots || []).join('、') || '/vol2';
-  $('#dir-hint').textContent = `必须位于允许的目录下：${roots}（容器内需可写）`;
-  $('#cache-state-label').textContent = `当前：${c.enabled ? '缓存开启' : '缓存关闭'} · ${c.prefetch_next ? '预取开启' : '预取关闭'} · 触发 ${c.trigger_percent}%`;
+  const roots = (META.allowed_cache_roots || []).join('、') || '/vol00/CACHE_DISK';
+  $('#dir-hint').textContent = `必须位于允许目录下：${roots}（可写）；更改目录不会移动旧文件，缓存按 STRM 相对路径保存`;
+  $('#cache-state-label').textContent = `缓存${c.enabled ? '开启' : '关闭'} · 下一集预取${c.prefetch_next ? '开启' : '关闭'} · 触发 ${c.trigger_percent}% · 预取阈值 ${c.prefetch_minutes == null ? 3 : c.prefetch_minutes} 分钟 · 并行 ${c.parallel_caches == null ? 2 : c.parallel_caches}`;
   setDirty(false);
 }
 
@@ -156,8 +194,10 @@ function collectCache() {
     cache: {
       enabled: $('#c-enabled').checked,
       prefetch_next: $('#c-prefetch').checked,
+      strm_auto_refresh: $('#c-strm-auto').checked,
       trigger_percent: numVal('#c-trigger', '触发进度'),
       prefetch_minutes: numVal('#c-pf-min', '预取时长阈值'),
+      parallel_caches: numVal('#c-parallel', '并行缓存数量'),
       dir: $('#c-dir').value.trim(),
       strm_root: $('#c-strm').value.trim(),
       max_size_gb: numVal('#c-maxgb', '缓存上限'),
@@ -172,14 +212,14 @@ function renderDirBrowser(d) {
   DIR_PATH = d.path || '';
   $('#dir-path').value = DIR_PATH;
   $('#dir-roots').innerHTML = (d.roots || []).map(r =>
-    `<button type="button" class="btn tiny ghost" data-root="${esc(r.path)}">${esc(r.name)}</button>`
+    `<button type="button" class="btn small ghost" data-root="${esc(r.path)}">${esc(r.name)}</button>`
   ).join('');
   const rows = [];
   if (d.parent) rows.push(`<div class="dir-item" data-dir="${esc(d.parent)}">.. 上级目录</div>`);
   (d.dirs || []).forEach(x => {
     rows.push(`<div class="dir-item" data-dir="${esc(x.path)}">${esc(x.name)}</div>`);
   });
-  $('#dir-list').innerHTML = rows.length ? rows.join('') : '<div class="muted" style="padding:10px;font-size:12px">没有子目录</div>';
+  $('#dir-list').innerHTML = rows.length ? rows.join('') : '<div class="muted" style="padding:14px;font-size:14px">没有子目录</div>';
   $('#dir-msg').textContent = d.error || `${(d.dirs || []).length} 个子目录`;
 }
 async function openDirModal(path) {
@@ -197,6 +237,18 @@ $('#dir-path').addEventListener('keydown', (e) => {
 });
 document.addEventListener('click', (e) => {
   if (e.target.closest('#btn-pick-strm')) { openDirModal($('#c-strm').value.trim()); return; }
+  if (e.target.closest('#btn-refresh-strm')) {
+    const btn = $('#btn-refresh-strm');
+    btn.disabled = true;
+    api('/api/action', { method: 'POST', body: { action: 'refresh_index' } })
+      .then(d => {
+        toast(`STRM 索引已重建，共 ${(d.result && d.result.entries) || 0} 条`, 'ok');
+        return loadOverview();
+      })
+      .catch(err => toast(err.message || '重建索引失败', 'err'))
+      .finally(() => { btn.disabled = false; });
+    return;
+  }
   if (e.target.closest('#dir-cancel')) { $('#dir-modal').classList.add('hidden'); return; }
   if (e.target.closest('#dir-go')) { openDirModal($('#dir-path').value.trim()); return; }
   if (e.target.closest('#dir-select')) {
