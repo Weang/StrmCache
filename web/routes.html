@@ -17,12 +17,6 @@
         <div class="sub">网盘挂载缓存工具 · 转发网关 + 剧集预缓存 · v<span id="ver">-</span></div>
       </div>
     </div>
-    <div class="top-actions">
-      <span id="local-ip" class="pill" title="本机局域网 IP">本机 IP: -</span>
-      <span id="health-pill" class="pill">连接中</span>
-      <button id="btn-reload" class="btn ghost small" title="放弃未保存的修改，重新读取配置">重置</button>
-      <button id="btn-save" class="btn primary small">保存并应用<span class="dirty-dot"></span></button>
-    </div>
   </header>
   <nav class="tabs">
     <a class="tab" href="/">首页</a>
@@ -85,6 +79,10 @@
       </div>
     </details>
   </section>
+  <div class="form-actions">
+    <button id="btn-reload" class="btn ghost small" title="放弃未保存的修改，重新读取配置">重置</button>
+    <button id="btn-save" class="btn primary small">保存并应用<span class="dirty-dot"></span></button>
+  </div>
 </main>
 
 <div id="toast" class="toast"></div>

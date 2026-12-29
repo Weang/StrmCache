@@ -53,11 +53,14 @@ CONFIG_PATH = os.environ.get("CONFIG_PATH") or os.path.join(BASE_DIR, "config", 
 DATA_DIR = os.path.normpath(os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data"))
 META_DIR = os.path.join(DATA_DIR, "meta")
 JOBS_FILE = os.path.join(DATA_DIR, "manual_jobs.json")
+PROTECTED_FILE = os.path.join(DATA_DIR, "protected.json")
 WEB_DIR = os.environ.get("WEB_DIR") or os.path.join(BASE_DIR, "web")
 # 管理界面多页面静态资源：URL 路径 -> (web 目录内文件名, Content-Type)
 WEB_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/manual": ("index.html", "text/html; charset=utf-8"),
+    "/files": ("index.html", "text/html; charset=utf-8"),
     "/routes": ("routes.html", "text/html; charset=utf-8"),
     "/routes.html": ("routes.html", "text/html; charset=utf-8"),
     "/proxy": ("proxy.html", "text/html; charset=utf-8"),
@@ -90,6 +93,8 @@ EMBY_REPORT_TTL = 45.0  # Emby/Jellyfin 播放进度上报的有效期（秒）�
 PLAY_JUMP_TOL = 8 * 1024 * 1024  # 判定 seek 的字节容差
 PREFETCH_WORKERS = 4  # 预取下一集时的 Range 并发连接数
 CHUNK_SIZE_MB = 4     # 缓存分块大小（MB）
+PLAY_PULL_DELAY_TENTHS = 20  # 起播后延迟 2 秒再开始整集拉取（0.1 秒为单位），先让播放器取完首个请求
+TAIL_INDEX_CHUNKS = 3    # 优先缓存的文件末尾分块数（MP4 的 moov 在末尾，起播要先取尾部）
 UA_DEFAULT = "Mozilla/5.0 (StrmCache)"
 EXT_BY_CONTENT_TYPE = {
     "video/mp4": ".mp4",
@@ -393,7 +398,7 @@ def normalize_config(raw, old: dict | None = None) -> dict:
     strm_root = os.path.normpath(strm_root)
 
     cache = {
-        "enabled": _bool_field(pick("enabled", old_c["enabled"]), True),
+        "enabled": True,  # 播放缓存默认且始终开启，不提供关闭开关
         "prefetch_next": _bool_field(pick("prefetch_next", old_c["prefetch_next"]), True),
         "play_prefix": normalize_play_prefix(pick("play_prefix", old_c["play_prefix"])),
         "dir": cache_dir,
@@ -786,6 +791,40 @@ def natkey(s: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
 
 
+SEASON_EP_RE = re.compile(r"(?i)\bs(\d{1,3})\s*[._\-\s]?\s*e(?:p)?(\d{1,4})\b")
+SEASON_DIR_RE = re.compile(r"(?i)(?:season\s*|s)(\d{1,3})(?:$|[^0-9])")
+SEASON_CN_RE = re.compile(r"第\s*(\d{1,3})\s*季")
+
+
+def parse_episode_num(fp: str) -> tuple[int, int] | None:
+    """从 STRM/视频文件名解析 (季, 集)，兼容 S01E02 / S1E2 / E02 / 第02集 / 02-标题 等命名。
+    文件名未带季号时从父目录名（Season 01 / S01 / 第1季）推断，默认第 1 季。
+    """
+    base = os.path.splitext(os.path.basename(fp))[0]
+    m = SEASON_EP_RE.search(base)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    ep = None
+    m = re.search(r"(?i)(?:^|[^a-z0-9])(?:e(?:p)?|第)\s*(\d{1,4})\s*(?:集|话|期)?(?:$|[^0-9])", base)
+    if m:
+        ep = int(m.group(1))
+    else:
+        m = re.match(r"^(\d{1,4})(?:[._\-\s]|$)", base)
+        if m:
+            ep = int(m.group(1))
+    if ep is None:
+        return None
+    parent = os.path.basename(os.path.dirname(fp))
+    sm = SEASON_DIR_RE.search(parent) or SEASON_CN_RE.search(parent)
+    return (int(sm.group(1)) if sm else 1), ep
+
+
+def season_dir_key(path: str):
+    name = os.path.basename(path)
+    sm = SEASON_DIR_RE.search(name) or SEASON_CN_RE.search(name)
+    return (0, int(sm.group(1)), natkey(name)) if sm else (1, 0, natkey(name))
+
+
 def parse_range_header(value: str, total: int):
     """Return (start, end) inclusive or None if unsatisfiable / malformed."""
     if not value:
@@ -1028,7 +1067,7 @@ class StrmIndex:
             return list(self.rel_to_fp.keys())
 
     def rel_for(self, raw_path: str) -> str | None:
-        """返回播放地址对应 STRM 文件相对索引根目录的路径（如 影视库/剧集/谷雨/S01E01.strm）。"""
+        """返回播放地址对应 STRM 文件相对索引根目录的路径（如 影视库/剧集/示例剧集/S01E01.strm）。"""
         fp = self.lookup(raw_path)
         if not fp:
             return None
@@ -1045,7 +1084,7 @@ class StrmIndex:
         return rel
 
     def rel_for_filename(self, name: str) -> str | None:
-        """按视频文件名（如 谷雨 - S01E02.mkv）匹配索引里的 STRM 文件相对路径。"""
+        """按视频文件名（如 示例剧集 - S01E02.mkv）匹配索引里的 STRM 文件相对路径。"""
         base = os.path.basename(unquote(name or ""))
         stem = os.path.splitext(base)[0].strip().lower()
         if not stem:
@@ -1057,7 +1096,7 @@ class StrmIndex:
         return self._rel_of(fp)
 
     def fp_for_any_path(self, raw_path: str) -> str | None:
-        """把媒体服务器返回的绝对路径（如 /vol1/1000/Strm/...）匹配为索引中的 STRM 文件。
+        """把媒体服务器返回的绝对路径（如 /strm/影视库/剧集/示例剧集/...）匹配为索引中的 STRM 文件。
         兼容 NAS 路径前缀与本地挂载点不同的情况，按路径后缀匹配。"""
         if not raw_path:
             return None
@@ -1072,7 +1111,10 @@ class StrmIndex:
         return None
 
     def next_episode_url(self, raw_path: str):
-        """Resolve the next episode's URL path for a given play URL path."""
+        """Resolve the next episode's URL path for a given play URL path.
+        按解析出的 (季, 集) 排序，兼容同目录混用不同命名前缀（如 S01E03.strm 与 剧名 - S01E02.strm）；
+        同季无更大集号时按季号进入下一季第一集。
+        """
         fp = self.lookup(raw_path)
         if not fp:
             return None, None
@@ -1084,19 +1126,31 @@ class StrmIndex:
                     siblings.append(os.path.join(season_dir, fn))
         except OSError:
             return None, None
-        siblings.sort(key=lambda p: natkey(os.path.basename(p)))
+
+        def ep_sort_key(p: str):
+            ep = parse_episode_num(p)
+            nk = natkey(os.path.basename(p))
+            return (0, ep[0], ep[1], nk) if ep else (1, 0, 0, nk)
+
+        siblings.sort(key=ep_sort_key)
         try:
             idx = siblings.index(fp)
         except ValueError:
             return None, None
-        if idx + 1 < len(siblings):
+        cur = parse_episode_num(fp)
+        if cur is not None:
+            for nxt in siblings[idx + 1:]:
+                nep = parse_episode_num(nxt)
+                if nep is None or nep > cur:
+                    return self.url_for(nxt), nxt
+        elif idx + 1 < len(siblings):
             nxt = siblings[idx + 1]
             return self.url_for(nxt), nxt
 
         # cross season: series_dir / Season XX / ...
-        series_dir = os.path.dirname(season_dir)
         if not re.search(r"(season|s\d+|第.*季|季)", os.path.basename(season_dir), re.I):
             return None, None
+        series_dir = os.path.dirname(season_dir)
         try:
             season_dirs = [
                 os.path.join(series_dir, d)
@@ -1105,19 +1159,20 @@ class StrmIndex:
             ]
         except OSError:
             return None, None
-        season_dirs.sort(key=lambda p: natkey(os.path.basename(p)))
+        season_dirs.sort(key=season_dir_key)
         try:
             s_idx = season_dirs.index(season_dir)
         except ValueError:
             return None, None
         for nd in season_dirs[s_idx + 1:]:
+            nk = season_dir_key(nd)
+            if cur is not None and nk[0] == 0 and nk[1] <= cur[0]:
+                continue
             try:
-                files = sorted(
-                    [os.path.join(nd, f) for f in os.listdir(nd) if f.lower().endswith(".strm")],
-                    key=lambda p: natkey(os.path.basename(p)),
-                )
+                files = [os.path.join(nd, f) for f in os.listdir(nd) if f.lower().endswith(".strm")]
             except OSError:
                 continue
+            files.sort(key=ep_sort_key)
             if files:
                 return self.url_for(files[0]), files[0]
         return None, None
@@ -1151,6 +1206,8 @@ class CacheEntry:
         self.meta_lock = threading.Lock()
         self.write_lock = threading.Lock()
         self.written: list[list[int]] = []  # 已写入磁盘的字节区间（合并后）
+        self.inflight: dict[int, threading.Event] = {}  # 正在回源下载的分块：cid -> 完成事件
+        self.speed_samples: list[tuple[float, int]] = []  # 最近写入采样：(时间戳, bytes_done)，用于实时速度
         self.trigger_reason = ""
         self.goal_bytes = 0  # 手动预缓存的目标字节数；0 表示按配置的预取时长阈值自动计算
         self.manual = False  # 是否为手动预缓存任务产生的条目
@@ -1168,6 +1225,7 @@ class CacheEntry:
         if end <= off:
             return
         with self.write_lock:
+            prev_done = self.bytes_done
             out: list[list[int]] = []
             placed = False
             for s, e in self.written:
@@ -1197,6 +1255,34 @@ class CacheEntry:
                     if s <= cstart and e >= cend:
                         self.ready[ci] = 1
                         break
+            if self.bytes_done > prev_done:
+                now = time.time()
+                self.speed_samples.append((now, self.bytes_done))
+                while self.speed_samples and self.speed_samples[0][0] < now - 8.0:
+                    self.speed_samples.pop(0)
+
+    def current_speed(self, now: float | None = None) -> float:
+        """最近写入缓存的实时速度（字节/秒）；超过 3 秒无新写入视为 0。"""
+        now = time.time() if now is None else now
+        with self.write_lock:
+            samples = self.speed_samples
+            if not samples:
+                return 0.0
+            last_ts, last_b = samples[-1]
+            if now - last_ts > 3.0:
+                return 0.0
+            first_ts, first_b = samples[0]
+            for ts, b in samples:
+                if ts >= now - 5.0:
+                    first_ts, first_b = ts, b
+                    break
+            dt = last_ts - first_ts
+            if dt < 0.3 and len(samples) >= 2:
+                first_ts, first_b = samples[0]
+                dt = last_ts - first_ts
+            if dt < 0.05:
+                return 0.0
+            return max(0.0, (last_b - first_b) / dt)
 
     def rebuild_ready(self):
         """根据已写入区间重建就绪分块位图。"""
@@ -1281,6 +1367,9 @@ class Engine:
         # 手动预缓存任务（按顺序缓存指定文件夹/STRM 文件的全部/百分比/分钟数），持久化到缓存目录
         self.jobs_lock = threading.RLock()
         self.manual_tasks: list[dict] = []
+        # 标记为「不自动删除」的文件夹或文件相对路径（文件夹对其下所有文件生效）
+        self.protected_paths: set[str] = set()
+        self._load_protected()
         self.shutting_down = False
         self._job_seq = 0
 
@@ -1969,6 +2058,7 @@ class Engine:
                     ent.kind = "playing"
                     ent.status = "playing"
                     ent.stop.set()
+                    ent.play_pull_started = False  # 旧后台拉取已取消，重播时允许重新启动
                     ent.manual = False
                     ent.goal_bytes = 0
                     ent.trigger_reason = "正在播放"
@@ -1986,7 +2076,15 @@ class Engine:
                 self.cache[key] = ent
                 created = True
         if not (created or converted):
-            return ent
+            # 播放暂停取消后恢复播放：重启后台整集拉取（从已缓存字节续传）
+            if (ent.kind == "playing" and ent.status != "complete" and ent.stop.is_set()
+                    and ent.total > 0 and ent.bytes_done < ent.total * 0.999
+                    and not getattr(ent, "play_pull_started", False)):
+                ent.stop.clear()
+                ent.play_pull_started = False
+                start_pull = True
+            else:
+                return ent
         try:
             os.makedirs(os.path.dirname(ent.data_path), exist_ok=True)
             # 不预分配完整视频大小：文件只随实际写入的缓存数据增长
@@ -2003,12 +2101,41 @@ class Engine:
             log.info("PLAY 开始播放，取消预缓存并转为播放缓存: %s", ent.rel_path)
         else:
             log.info("PLAY 开始播放，创建播放缓存: %s", ent.rel_path)
+        # 播放开始后按该请求后台拉取整集，直到 100%；与「已缓存文件」进度保持一致
+        start_pull = False
+        with self.lock:
+            if ent.total > 0 and ent.bytes_done < ent.total * 0.999 and not getattr(ent, "play_pull_started", False):
+                ent.play_pull_started = True
+                start_pull = True
+        if start_pull:
+            threading.Thread(
+                target=self._play_pull_thread, args=(ent, headers or {}),
+                name=f"playpull-{key[:8]}", daemon=True,
+            ).start()
         return ent
 
+    def _play_pull_thread(self, ent: "CacheEntry", headers: dict):
+        try:
+            # 起播后先让播放器把首个请求（通常先取文件尾部索引）取完，再开始整集拉取：
+            # 避免后台并发抢占上游带宽，导致起播缓冲变慢
+            for _ in range(PLAY_PULL_DELAY_TENTHS):
+                time.sleep(0.1)
+                if not getattr(ent, "play_pull_started", False):
+                    return  # 播放已结束或被接管，不再拉取
+            self._prefetch_runner(
+                ent.target, ent.path, "正在播放", None,
+                for_play=True, probe=(ent.total, headers or ent.headers),
+            )
+        except Exception as e:  # noqa
+            log.warning("PLAY 整集拉取失败 rel=%s err=%s", ent.rel_path, e)
+
     def _prefetch_goal_bytes(self, key: str, total: int, ent: "CacheEntry | None" = None) -> int:
-        """预取目标字节数：手动任务使用条目自身的目标；自动预取按配置的分钟数阈值（0 表示取完整集）。"""
-        if ent is not None and ent.goal_bytes > 0:
-            return min(int(total), int(ent.goal_bytes))
+        """预取目标字节数：播放整集拉取取完整文件；手动任务用自身目标；自动预取按分钟数阈值。"""
+        if ent is not None:
+            if ent.kind == "playing":
+                return int(total)
+            if ent.goal_bytes > 0:
+                return min(int(total), int(ent.goal_bytes))
         c = self.hub.cfg["cache"]
         goals = [int(total)]
         mins = int(c.get("prefetch_minutes") or 0)
@@ -2070,10 +2197,13 @@ class Engine:
     def _prefetch_runner(self, target: str, path: str, reason: str, trigger_key: str | None,
                          goal_bytes: int = 0, manual: bool = False,
                          probe: tuple[int, dict] | None = None,
-                         stop_event: threading.Event | None = None) -> str:
-        """缓存一个视频文件：自动预取下一集与手动预缓存共用。
+                         stop_event: threading.Event | None = None,
+                         for_play: bool = False) -> str:
+        """缓存一个视频文件：自动预取下一集、播放整集拉取与手动预缓存共用。
+        for_play=True 时保留 kind=playing，按完整文件大小后台拉满。
         返回 "done"（达到目标或已完整）/"stopped"/"failed"/"playing"/"skipped:<原因>"。"""
         key = cache_key(target, path)
+        tag = "PLAYPULL" if for_play else "PREFETCH"
         workers = PREFETCH_WORKERS
         chunk_size = max(1024, CHUNK_SIZE_MB * 1048576)
         t0 = time.time()
@@ -2094,7 +2224,7 @@ class Engine:
             self._release_trigger(trigger_key)
             return "stopped"
 
-        if not manual:
+        if not manual and not for_play:
             mins_cfg = int(self.hub.cfg["cache"].get("prefetch_minutes") or 0)
             if mins_cfg > 0:
                 # 自动预取需要按视频时长换算目标字节数：等待时长探测完成（最多约 3 秒），避免误按完整文件下载
@@ -2114,10 +2244,11 @@ class Engine:
         with self.lock:
             existing = self.cache.get(key)
             if existing is not None:
-                if existing.kind == "playing":
-                    return "skipped:正在播放，已跳过"
-                if existing.status == "prefetching":
-                    return "skipped:已有预取任务在进行"
+                if not for_play:
+                    if existing.kind == "playing":
+                        return "skipped:正在播放，已跳过"
+                    if existing.status == "prefetching":
+                        return "skipped:已有预取任务在进行"
                 if (
                     existing.total != total
                     or existing.chunk_size != chunk_size
@@ -2139,13 +2270,16 @@ class Engine:
                 ent.failed_reason = ""
                 if reason:
                     ent.trigger_reason = reason
-                cur_goal = ent.goal_bytes if (manual and ent.goal_bytes > 0) else self._prefetch_goal_bytes(key, total, ent)
+                cur_goal = total if for_play else (
+                    ent.goal_bytes if (manual and ent.goal_bytes > 0)
+                    else self._prefetch_goal_bytes(key, total, ent)
+                )
                 if ent.status == "complete" or ent.bytes_done >= cur_goal:
                     ent.status = "complete" if ent.bytes_done >= total else "ready"
                     ent.last_meta_save = time.time()
                     ent.save_meta(ent.status == "complete")
                     return "done"
-                ent.status = "prefetching"
+                ent.status = "playing" if for_play else "prefetching"
                 ent.stop.clear()
                 ent.failed_chunks = 0
                 ent.headers = {k: v for k, v in hdrs.items() if k in KEEP_UPSTREAM_HEADERS and v} or ent.headers
@@ -2156,7 +2290,8 @@ class Engine:
                     self._release_trigger(trigger_key)
                     return "stopped"
                 rel = self.cache_rel_path(path, hdrs, key)
-                ent = CacheEntry(key, target, path, rel, total, chunk_size, hdrs, directory, kind="prefetch")
+                ent = CacheEntry(key, target, path, rel, total, chunk_size, hdrs, directory,
+                                 kind="playing" if for_play else "prefetch")
                 ent.goal_bytes = max(0, int(goal_bytes or 0)) if manual else 0
                 ent.manual = manual
                 ent.trigger_reason = reason
@@ -2181,11 +2316,11 @@ class Engine:
             self._release_trigger(trigger_key)
             return "failed"
 
-        log.info("PREFETCH 开始 reason=%s total=%.2fGB goal=%.2fGB chunks=%d workers=%d resume=%s manual=%s rel=%s",
-                 reason, total / 1073741824, self._prefetch_goal_bytes(key, total, ent) / 1073741824,
+        log.info("%s 开始 reason=%s total=%.2fGB goal=%.2fGB chunks=%d workers=%d resume=%s manual=%s rel=%s",
+                 tag, reason, total / 1073741824, self._prefetch_goal_bytes(key, total, ent) / 1073741824,
                  ent.n_chunks, workers, resume, manual, ent.rel_path)
         with self.lock:
-            if self.cache.get(key) is not ent or ent.kind != "prefetch":
+            if self.cache.get(key) is not ent or (not for_play and ent.kind != "prefetch"):
                 try:
                     os.close(fd)
                 except OSError:
@@ -2193,23 +2328,48 @@ class Engine:
                 return "skipped:条目状态已变化"
 
         q: "queue.Queue[int]" = queue.Queue()
-        pending = 0
         goal_now = self._prefetch_goal_bytes(key, total, ent)
         # 目标已知时只排队目标范围内需要的分块，避免多下目标之外的数据占用空间
         need_chunks = ent.n_chunks if goal_now >= total else min(
             ent.n_chunks, (goal_now + chunk_size - 1) // chunk_size
         )
+        queued: set[int] = set()
+        failed_idx: list[int] = []
+        # 尾部索引分块必须先下完：MP4 的 moov 在末尾，起播要先取尾部
+        tail_needed = [i for i in range(max(0, ent.n_chunks - TAIL_INDEX_CHUNKS), ent.n_chunks)
+                       if not ent.ready[i]]
+
+        def tail_ready() -> bool:
+            for i in tail_needed:
+                if not ent.ready[i] and i not in failed_idx:
+                    return False
+            return True
+
+        def goal_reached() -> bool:
+            return tail_ready() and self._prefetch_reached(ent, total)
+
+        def enqueue(idx: int):
+            if idx < 0 or idx >= ent.n_chunks or idx in queued or ent.ready[idx]:
+                return
+            queued.add(idx)
+            q.put(idx)
+
+        # 优先缓存文件尾部索引：MP4 的 moov 在文件末尾，播放器起播必须先取尾部，
+        # 先把末尾几个分块（约 12MB）拉下来，之后起播就能直接命中本地，不再回源卡顿
+        for idx in range(max(0, ent.n_chunks - TAIL_INDEX_CHUNKS), ent.n_chunks):
+            enqueue(idx)
         for i in range(max(0, need_chunks)):
-            if not ent.ready[i]:
-                q.put(i)
-                pending += 1
+            enqueue(i)
+        pending = q.qsize()
         if pending == 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
             ent.mark_written(0, total)
-            if ent.kind == "prefetch":
+            if for_play:
+                ent.status = "playing"
+            else:
                 ent.status = "complete"
                 ent.failed_reason = ""
                 ent.last_meta_save = time.time()
@@ -2217,10 +2377,21 @@ class Engine:
             return "done"
         progress_mark = [int(ent.bytes_done * 100 / total)]
 
+        def mark_ready():
+            if for_play:
+                with self.lock:
+                    if ent.status != "complete":
+                        ent.status = "complete" if ent.bytes_done >= total else "playing"
+                        ent.last_meta_save = time.time()
+                        ent.save_meta(ent.status == "complete")
+                ent.stop.set()
+            else:
+                self._mark_prefetch_ready(ent, total)
+
         def worker(wid: int):
-            while not ent.stop.is_set() and not job_stopped() and ent.kind == "prefetch":
-                if self._prefetch_reached(ent, total):
-                    self._mark_prefetch_ready(ent, total)
+            while not ent.stop.is_set() and not job_stopped() and (for_play or ent.kind == "prefetch"):
+                if goal_reached():
+                    mark_ready()
                     return
                 try:
                     idx = q.get_nowait()
@@ -2234,52 +2405,62 @@ class Engine:
                 ok = False
                 aborted = False
                 last_err = None
-                for attempt in range(3):
-                    if ent.stop.is_set() or job_stopped() or ent.kind != "prefetch":
-                        aborted = True
-                        break
-                    conn = None
-                    try:
-                        conn, resp = open_upstream(
-                            target, "GET", path,
-                            {"Range": f"bytes={start}-{end}", "User-Agent": UA_DEFAULT},
-                            READ_TIMEOUT,
-                        )
-                        if resp is None:
-                            raise RuntimeError("no response")
-                        if resp.status not in (200, 206):
-                            raise RuntimeError(f"HTTP {resp.status}")
-                        if resp.status == 200 and start > 0:
-                            raise RuntimeError("upstream ignored Range")
-                        got = 0
-                        off = start
-                        while got < want:
-                            if ent.stop.is_set() or job_stopped() or ent.kind != "prefetch":
-                                aborted = True
-                                break
-                            block = resp.read(min(STREAM_BLOCK, want - got))
-                            if not block:
-                                break
-                            n = os.pwrite(fd, block, off)
-                            off += n
-                            got += n
-                        if aborted:
+                # 登记为正在回源下载：播放请求命中同一分块时等待它完成，避免重复下载抢带宽
+                chunk_ev = threading.Event()
+                ent.inflight[idx] = chunk_ev
+                try:
+                    for attempt in range(3):
+                        if ent.stop.is_set() or job_stopped() or (not for_play and ent.kind != "prefetch"):
+                            aborted = True
                             break
-                        if got != want:
-                            raise RuntimeError(f"short read {got}/{want}")
-                        ok = True
-                        break
-                    except Exception as e:  # noqa
-                        last_err = e
-                        time.sleep(0.8 + attempt * 0.7)
-                    finally:
-                        if conn is not None:
-                            try:
-                                conn.close()
-                            except Exception:
-                                pass
+                        conn = None
+                        try:
+                            conn, resp = open_upstream(
+                                target, "GET", path,
+                                {"Range": f"bytes={start}-{end}", "User-Agent": UA_DEFAULT},
+                                READ_TIMEOUT,
+                            )
+                            if resp is None:
+                                raise RuntimeError("no response")
+                            if resp.status not in (200, 206):
+                                raise RuntimeError(f"HTTP {resp.status}")
+                            if resp.status == 200 and start > 0:
+                                raise RuntimeError("upstream ignored Range")
+                            got = 0
+                            off = start
+                            while got < want:
+                                if ent.stop.is_set() or job_stopped() or (not for_play and ent.kind != "prefetch"):
+                                    aborted = True
+                                    break
+                                block = resp.read(min(STREAM_BLOCK, want - got))
+                                if not block:
+                                    break
+                                n = os.pwrite(fd, block, off)
+                                off += n
+                                got += n
+                            if aborted:
+                                # 中断前已落盘的部分也要登记，保证已缓存进度与文件大小一致
+                                if got > 0:
+                                    ent.mark_written(start, got)
+                                break
+                            if got != want:
+                                raise RuntimeError(f"short read {got}/{want}")
+                            ok = True
+                            break
+                        except Exception as e:  # noqa
+                            last_err = e
+                            time.sleep(0.8 + attempt * 0.7)
+                        finally:
+                            if conn is not None:
+                                try:
+                                    conn.close()
+                                except Exception:
+                                    pass
+                finally:
+                    ent.inflight.pop(idx, None)
+                    chunk_ev.set()
                 if aborted:
-                    if ent.kind == "prefetch" and not ent.stop.is_set() and not job_stopped():
+                    if (for_play or ent.kind == "prefetch") and not ent.stop.is_set() and not job_stopped():
                         q.put(idx)
                         continue
                     return
@@ -2289,8 +2470,8 @@ class Engine:
                     if now_m - ent.last_meta_save >= 5.0:
                         ent.last_meta_save = now_m
                         ent.save_meta(False)
-                    if self._prefetch_reached(ent, total):
-                        self._mark_prefetch_ready(ent, total)
+                    if goal_reached():
+                        mark_ready()
                         return
                     with self.lock:
                         done = ent.bytes_done
@@ -2299,11 +2480,12 @@ class Engine:
                         progress_mark[0] = pct
                         elapsed = max(0.1, time.time() - t0)
                         speed = done / elapsed / 1048576
-                        log.info("PREFETCH %d%% (%.1f/%.1fGB) %.1fMB/s rel=%s",
-                                 pct, done / 1073741824, total / 1073741824, speed, ent.rel_path)
+                        log.info("%s %d%% (%.1f/%.1fGB) %.1fMB/s rel=%s",
+                                 tag, pct, done / 1073741824, total / 1073741824, speed, ent.rel_path)
                 else:
                     ent.failed_chunks += 1
-                    log.warning("PREFETCH 分块 %d 失败 path=%s err=%s", idx, path[-60:], last_err)
+                    failed_idx.append(idx)
+                    log.warning("%s 分块 %d 失败 path=%s err=%s", tag, idx, path[-60:], last_err)
 
         threads = [threading.Thread(target=worker, args=(i,), name=f"pf-w{i}", daemon=True) for i in range(workers)]
         for t in threads:
@@ -2315,6 +2497,14 @@ class Engine:
         except OSError:
             pass
         ent.last_access = time.time()
+        if for_play:
+            with self.lock:
+                if ent.status != "complete":
+                    ent.status = "complete" if ent.bytes_done >= total * 0.999 else "playing"
+                    ent.last_meta_save = time.time()
+                    ent.save_meta(ent.status == "complete")
+            self._release_trigger(trigger_key)
+            return "done" if ent.bytes_done >= total * 0.999 else "stopped"
         if ent.kind == "prefetch":
             # 清理被中止/超出目标的未记录尾部数据，缓存文件只保留已缓存的数据大小
             goal_now = self._prefetch_goal_bytes(key, total, ent)
@@ -2324,6 +2514,14 @@ class Engine:
             if goal_now > 0 and max_end > goal_now and ent.bytes_done >= goal_now:
                 # 已达成目标：把最后一个分块中超出目标的部分截断，避免多占磁盘
                 keep = min(max_end, goal_now)
+            # 保留文件末尾的索引分块（moov）：起播时播放器先取文件尾部，
+            # 若按目标截断掉，后续起播仍要回源取索引而卡顿
+            tail_from = max(0, (ent.n_chunks - TAIL_INDEX_CHUNKS) * chunk_size)
+            tail_end = 0
+            with ent.write_lock:
+                for s0, e0 in ent.written:
+                    if int(s0) >= tail_from:
+                        tail_end = max(tail_end, int(e0))
             if keep < total:
                 with ent.write_lock:
                     segs = []
@@ -2331,11 +2529,14 @@ class Engine:
                         s1, e1 = min(int(s0), keep), min(int(e0), keep)
                         if e1 > s1:
                             segs.append([s1, e1])
+                        elif int(s0) >= tail_from and int(e0) > int(s0):
+                            segs.append([int(s0), int(e0)])
                     ent.written = segs
                 ent.rebuild_ready()
                 # 已截断为目标大小（非完整文件）时不能标记为 complete
                 if ent.status == "complete":
                     ent.status = "ready"
+            keep = max(keep, tail_end)
             try:
                 if os.path.getsize(ent.data_path) > keep:
                     os.truncate(ent.data_path, keep)
@@ -2355,7 +2556,7 @@ class Engine:
             ent.last_meta_save = time.time()
             ent.save_meta(complete)
             pct = ent.bytes_done * 100 / total if total > 0 else 0
-            log.info("PREFETCH 达到阈值，暂停等待播放 (%.1f%%) rel=%s", pct, ent.rel_path)
+            log.info("PREFETCH 达到阈值，移出任务列表 (%.1f%%) rel=%s", pct, ent.rel_path)
             self._release_trigger(trigger_key)
             return "done"
         stopped = ent.stop.is_set() or job_stopped()
@@ -2408,6 +2609,55 @@ class Engine:
         except OSError as e:
             log.warning("保存手动预缓存任务失败: %s", e)
 
+    # ---- 不自动删除标记（文件夹 / 文件）
+    @staticmethod
+    def _norm_protect_path(path) -> str:
+        p = str(path or "").replace("\\", "/").strip("/")
+        return "/".join(x for x in p.split("/") if x and x not in (".", ".."))
+
+    def _load_protected(self):
+        try:
+            with open(PROTECTED_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            items = data if isinstance(data, list) else (data.get("paths") or [])
+            self.protected_paths = {
+                p for x in items if (p := self._norm_protect_path(x))
+            }
+        except (OSError, ValueError, AttributeError):
+            self.protected_paths = set()
+
+    def _save_protected(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = PROTECTED_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"paths": sorted(self.protected_paths)}, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, PROTECTED_FILE)
+        except OSError as e:
+            log.warning("保存不自动删除标记失败: %s", e)
+
+    def _protects(self, rel: str) -> bool:
+        """文件自身或其任一级父目录被标记不自动删除时返回 True。"""
+        norm = self._norm_protect_path(rel)
+        if not norm or not self.protected_paths:
+            return False
+        parts = norm.split("/")
+        return any("/".join(parts[:i]) in self.protected_paths for i in range(1, len(parts) + 1))
+
+    def set_protected(self, path: str, protected: bool) -> dict:
+        norm = self._norm_protect_path(path)
+        if not norm:
+            raise ConfigError("路径不能为空")
+        with self.jobs_lock:
+            if protected:
+                self.protected_paths.add(norm)
+            else:
+                self.protected_paths.discard(norm)
+            self._save_protected()
+            with self.lock:
+                affected = sum(1 for e in self.cache.values() if self._protects(e.rel_path))
+        return {"path": norm, "protected": bool(protected), "affected": affected}
+
     def _new_task_id(self, now: float) -> str:
         self._job_seq += 1
         return f"{int(now * 1000):x}-{self._job_seq:x}"
@@ -2432,7 +2682,7 @@ class Engine:
         st = str(task.get("status") or "queued")
         if st in ("queued", "running", "pending"):
             task["status"] = "queued"
-        elif st not in ("done", "cancelled", "failed"):
+        elif st not in ("done", "cancelled", "failed", "paused"):
             task["status"] = "failed"
         task["value"] = int(task.get("value") or 0)
         task["total"] = int(task.get("total") or 0)
@@ -2745,7 +2995,7 @@ class Engine:
                 key = it.get("key") or ""
                 if key:
                     old = [t for t in self.manual_tasks if t.get("key") == key]
-                    if any(t.get("status") in ("queued", "running") for t in old):
+                    if any(t.get("status") in ("queued", "running", "paused") for t in old):
                         continue
                     if old:
                         self.manual_tasks = [t for t in self.manual_tasks if t.get("key") != key]
@@ -2792,12 +3042,14 @@ class Engine:
             if task is None:
                 raise ConfigError("任务不存在")
             st = task.get("status")
-            if st == "queued":
+            if st in ("queued", "paused"):
+                task["_paused"] = False
                 task["status"] = "cancelled"
                 task["error"] = ""
                 task["updated"] = time.time()
                 self._save_jobs_locked()
             elif st == "running":
+                task["_paused"] = False
                 ev = task.get("_stop")
                 if ev is not None:
                     ev.set()
@@ -2805,12 +3057,49 @@ class Engine:
                 self._save_jobs_locked()
             return self._task_public(task)
 
+    def pause_manual_job(self, task_id: str) -> dict:
+        with self.jobs_lock:
+            task = next((t for t in self.manual_tasks if t.get("id") == task_id), None)
+            if task is None:
+                raise ConfigError("任务不存在")
+            if task.get("status") not in ("queued", "running"):
+                raise ConfigError("仅可暂停等待中或缓存中的任务")
+            task["_paused"] = True
+            task["status"] = "paused"
+            ev = task.get("_stop")
+            if ev is not None:
+                ev.set()
+            task["updated"] = time.time()
+            self._save_jobs_locked()
+            return self._task_public(task)
+
+    def resume_manual_job(self, task_id: str) -> dict:
+        with self.jobs_lock:
+            task = next((t for t in self.manual_tasks if t.get("id") == task_id), None)
+            if task is None:
+                raise ConfigError("任务不存在")
+            if task.get("status") != "paused":
+                raise ConfigError("仅可继续已暂停的任务")
+            task["_paused"] = False
+            task["status"] = "queued"
+            ev = task.get("_stop")
+            if ev is not None:
+                ev.clear()
+            task["updated"] = time.time()
+            self._save_jobs_locked()
+            running = bool(task.get("_running"))
+            pub = self._task_public(task)
+        # 旧线程尚在退出时，由 _manual_worker 的 finally 自动重新调度
+        if not running:
+            self._schedule_manual_tasks()
+        return pub
+
     def delete_manual_job(self, task_id: str) -> dict:
         with self.jobs_lock:
             task = next((t for t in self.manual_tasks if t.get("id") == task_id), None)
             if task is None:
                 raise ConfigError("任务不存在")
-            if task.get("status") in ("queued", "running"):
+            if task.get("status") in ("queued", "running", "paused"):
                 raise ConfigError("任务仍在进行，请先取消")
             self.manual_tasks = [t for t in self.manual_tasks if t.get("id") != task_id]
             self._save_jobs_locked()
@@ -2844,7 +3133,7 @@ class Engine:
                 task["total"] = int(result.get("total") or task.get("total") or 0)
                 task["goal"] = int(result.get("goal") or task.get("goal") or 0)
                 if stop is not None and stop.is_set():
-                    task["status"] = "cancelled"
+                    task["status"] = "paused" if task.get("_paused") else "cancelled"
                     task["error"] = ""
                 elif st == "done":
                     task["status"] = "done"
@@ -2873,6 +3162,8 @@ class Engine:
         finally:
             task["_running"] = False
             task["_thread"] = None
+            if task.get("status") == "queued" and not self.shutting_down:
+                self._schedule_manual_tasks()
             self._schedule_manual_tasks()
 
     def _run_manual_task(self, task: dict) -> dict:
@@ -3242,7 +3533,18 @@ class Engine:
             while pos <= end:
                 cid = pos // ent.chunk_size
                 cend = min(end, (cid + 1) * ent.chunk_size - 1)
-                if cid < len(ent.ready) and ent.ready[cid]:
+                local_ready = cid < len(ent.ready) and ent.ready[cid]
+                if not local_ready:
+                    # 后台整集拉取正在下载同一分块：等它写完本地再决定是否回源，
+                    # 避免与后台并发重复下载同一段数据、互相抢占上游带宽
+                    chunk_ev = ent.inflight.get(cid)
+                    if chunk_ev is not None:
+                        try:
+                            chunk_ev.wait(timeout=15)
+                        except Exception:  # noqa
+                            pass
+                        local_ready = cid < len(ent.ready) and ent.ready[cid]
+                if local_ready:
                     off = pos
                     while off <= cend:
                         block = os.pread(fd, min(STREAM_BLOCK, cend - off + 1), off)
@@ -3337,12 +3639,17 @@ class Engine:
     def _scan_cached_files(self) -> tuple[list[dict], int]:
         """直接扫描缓存目录，返回实际存在的视频文件（大小、总大小、百分比）及总磁盘占用。
         缓存目录内不含任何 JSON 元数据；用户手动删除文件后，列表与占用会立即反映真实状态。
+        已缓存大小按已写入字节区间统计（与「正在拉取的任务」同源）：播放器探测时长时
+        会请求文件尾部 Range，使稀疏文件逻辑大小撑到整集，直接用 st_size 会误显示 100%。
         """
         total_by_rel: dict[str, int] = {}
+        done_by_rel: dict[str, int] = {}
         with self.lock:
             for e in self.cache.values():
                 if e.total > 0:
                     total_by_rel[e.rel_path] = max(total_by_rel.get(e.rel_path, 0), int(e.total))
+                    if not e.removed:
+                        done_by_rel[e.rel_path] = max(done_by_rel.get(e.rel_path, 0), int(e.bytes_done))
         try:
             names = os.listdir(META_DIR)
         except OSError:
@@ -3357,6 +3664,15 @@ class Engine:
                 tot = int(meta.get("total") or 0)
                 if rel and tot > 0:
                     total_by_rel.setdefault(rel, tot)
+                    if meta.get("complete"):
+                        done = tot
+                    else:
+                        done = sum(
+                            max(0, min(tot, int(end)) - max(0, int(start)))
+                            for start, end in (meta.get("written") or [])
+                            if isinstance(start, (int, float)) and isinstance(end, (int, float))
+                        )
+                    done_by_rel[rel] = max(done_by_rel.get(rel, 0), min(tot, done))
             except Exception:  # noqa
                 continue
         files: list[dict] = []
@@ -3379,16 +3695,20 @@ class Engine:
                 disk_used += disk
                 rel = os.path.relpath(fp, root).replace(os.sep, "/")
                 tot = total_by_rel.get(rel, 0)
-                pct = round(min(100.0, size * 100 / tot), 1) if tot > 0 else (100.0 if size > 0 else 0.0)
+                done = done_by_rel.get(rel)
+                cached = min(size, done) if done is not None else size
+                pct = round(min(100.0, cached * 100 / tot), 1) if tot > 0 else (100.0 if cached > 0 else 0.0)
                 files.append({
                     "rel": rel,
                     "name": fn,
-                    "size": size,
+                    "size": cached,
                     "total": tot,
                     "pct": pct,
                     "mtime": st.st_mtime,
+                    "protected": self._protects(rel),
                 })
-        files.sort(key=lambda x: x["rel"])
+        # 按文件时间倒序：最近缓存/更新的文件排在最前
+        files.sort(key=lambda x: (-x["mtime"], x["rel"]))
         return files, disk_used
 
     def clear_cache(self) -> dict:
@@ -3506,6 +3826,8 @@ class Engine:
                             ent.last_meta_save = now
                             ent.save_meta(ent.total > 0 and ent.bytes_done >= ent.total)
                         continue
+                    ent.stop.set()  # 取消后台整集拉取，已缓存数据保留
+                    ent.play_pull_started = False
                     ent.kind = "prefetch"
                     pct = ent.bytes_done * 100 / ent.total if ent.total > 0 else 0
                     if ent.total > 0 and ent.bytes_done >= ent.total:
@@ -3525,6 +3847,7 @@ class Engine:
                             (e.last_access, k, e) for k, e in remaining
                             if e.status != "prefetching"
                             and not (e.kind == "playing" and (e.readers > 0 or k in active_keys))
+                            and not self._protects(e.rel_path)
                         ),
                         key=lambda t: t[0],
                     )
@@ -3570,31 +3893,35 @@ class Engine:
                 pull_done = bool(st.get("pull_done")) if st else False
                 if e.total > 0 and pulled >= e.total * 0.999:
                     pull_done = True
-                # 播放拉取：仅本次有活跃播放会话且未拉满时显示；拉满 100% 或会话已结束则移出
-                if is_play and (st is None or pull_done):
+                # 拉取进度到 100%（整集已拉取完成）就移出「正在拉取的任务」
+                if e.total > 0 and (pull_done or e.bytes_done >= e.total * 0.999):
+                    continue
+                # 播放拉取：仅本次有活跃播放会话且未拉满时显示
+                if is_play and st is None:
                     continue
                 goal_bytes = 0
                 if is_play:
-                    status = "active" if key in active_keys else "paused"
-                    if status == "active":
-                        playing_count += 1
-                    progress = pulled * 100 / e.total if e.total > 0 else 0.0
+                    if key not in active_keys:
+                        # 播放会话已暂停/结束：取消后台拉取并移出任务列表，已缓存数据保留
+                        e.stop.set()
+                        e.play_pull_started = False
+                        continue
+                    status = "active"
+                    playing_count += 1
+                    # 与「已缓存文件」统一按实际缓存字节计算进度
+                    progress = e.bytes_done * 100 / e.total if e.total > 0 else 0.0
                     source = "播放拉取"
                     client = st.get("client", "-") if st else "-"
                     player = (st.get("player", "") or "") if st else ""
                 else:
-                    if e.status == "prefetching":
-                        status = "active"
-                        active += 1
-                    elif e.status in ("ready", "complete") and e.trigger_reason.startswith("ratio="):
-                        # 因触发进度预加载的下一集：拉到阈值后暂停，直到开始播放才重新变为活跃
-                        status = "paused"
-                    else:
-                        # 历史普通缓存不作为拉取任务显示
+                    # 下一集预取：仅在拉取中显示；达到预取时长阈值（或整集完成）后立即移出列表，
+                    # 缓存文件保留，开始播放时由播放流程接管并继续拉满整集
+                    if e.status != "prefetching":
                         continue
+                    status = "active"
+                    active += 1
                     goal_bytes = int(self._prefetch_goal_bytes(key, e.total, e))
-                    denom = goal_bytes if goal_bytes > 0 else e.total
-                    progress = e.bytes_done * 100 / denom if denom > 0 else 0.0
+                    progress = e.bytes_done * 100 / e.total if e.total > 0 else 0.0
                     source = "预加载下一集"
                     client = ""
                     player = ""
@@ -3604,13 +3931,14 @@ class Engine:
                     "key": key,
                     "name": e.rel_path[:120],
                     "rel_path": e.rel_path,
-                    "status": status,  # active | paused
+                    "status": status,  # active
                     "kind": "playing" if is_play else "prefetch",
                     "source": source,
                     "client": client,
                     "player": player,
                     "pct": round(max(0.0, min(100.0, progress)), 1),
                     "cached_bytes": int(e.bytes_done),
+                    "speed_bps": round(e.current_speed(), 1),
                     "total_bytes": int(e.total),
                     "goal_bytes": int(goal_bytes),
                     "pulled_bytes": int(min(pulled, e.total)) if e.total > 0 else 0,
@@ -3620,25 +3948,36 @@ class Engine:
                     "readers": e.readers,
                     "last_access": e.last_access,
                 })
-            tasks.sort(key=lambda x: (0 if x["status"] == "active" else 1, -x["last_access"]))
+            tasks.sort(key=lambda x: -x["last_access"])
+            task_rels = {t["rel_path"] for t in tasks}
             ent_stats = {
-                k: (int(e.bytes_done), int(e.total), e.status)
+                k: (int(e.bytes_done), int(e.total), e.status,
+                    round(e.current_speed(), 1), int(e.goal_bytes), e.rel_path,
+                    os.path.isfile(e.data_path))
                 for k, e in self.cache.items()
             }
         # 手动预缓存任务快照（按文件显示，每个文件一行）
         with self.jobs_lock:
             tasks_raw = [self._task_public(t) for t in self.manual_tasks]
         manual_tasks = []
-        rel_set = {f["rel"] for f in cached_files}
+        manual_active_rels = set()
+        # 正在拉取的未缓存完文件只显示在「正在拉取的任务」，不重复出现在「已缓存文件」
+        cached_files = [f for f in cached_files if f["rel"] not in task_rels]
         for t in tasks_raw:
             key = t.get("key") or ""
             info = ent_stats.get(key)
             ent_bytes = int(info[0]) if info else 0
             ent_total = int(info[1]) if info else 0
+            ent_speed = float(info[3]) if info else 0.0
+            ent_goal = int(info[4]) if info else 0
+            ent_rel = info[5] if info else ""
             st = str(t.get("status") or "queued")
-            goal = int(t.get("goal") or 0)
+            goal = int(t.get("goal") or 0) or ent_goal
             total_b = int(t.get("total") or 0) or ent_total
-            missing_file = bool(t.get("rel")) and t["rel"] not in rel_set
+            # 缓存条目与磁盘文件是否存在（不能用 .strm 相对路径比对真实视频文件名）
+            missing_file = not (info and info[6])
+            if st in ("queued", "running", "paused") and ent_rel:
+                manual_active_rels.add(ent_rel)
             if missing_file:
                 ent_bytes = 0
             if ent_bytes > 0:
@@ -3673,10 +4012,37 @@ class Engine:
                 "goal_bytes": int(goal),
                 "cached_bytes": int(cached),
                 "pct": pct,
+                "speed_bps": int(ent_speed) if st in ("running", "queued") and not missing_file else 0,
                 "created": t.get("created", 0),
                 "updated": t.get("updated", 0),
             })
-        manual_tasks.sort(key=lambda x: (0 if x["status"] in ("running", "queued") else 1, -x["updated"]))
+        # 按创建顺序稳定排序（新批次在前），暂停/继续只改状态不改顺序
+        manual_tasks.sort(key=lambda x: (0 if x["status"] in ("running", "queued", "paused") else 1, -x["created"]))
+        # 正在手动缓存 / 暂停待续的文件同样不重复出现在「已缓存文件」
+        cached_files = [f for f in cached_files if f["rel"] not in manual_active_rels]
+        # 文件夹视角汇总：各级目录的已缓存大小、视频总大小、文件数及保护状态
+        folders: dict[str, dict] = {}
+        for f in cached_files:
+            parts = f["rel"].split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                fp = "/".join(parts[:i])
+                item = folders.get(fp)
+                if item is None:
+                    item = {
+                        "path": fp,
+                        "name": parts[i - 1],
+                        "parent": "/".join(parts[:i - 1]),
+                        "size": 0,
+                        "total": 0,
+                        "files": 0,
+                        "protected": self._protects(fp),
+                        "direct": fp in self.protected_paths,
+                    }
+                    folders[fp] = item
+                item["size"] += f["size"]
+                item["total"] += f["total"]
+                item["files"] += 1
+        cached_folders = sorted(folders.values(), key=lambda x: (x["parent"], x["name"]))
         for key, target, path, total in to_probe[:8]:
             self.ensure_duration(target, path, total, key)
         directory = self.dir
@@ -3703,6 +4069,8 @@ class Engine:
             "tasks": tasks,
             "entry_count": len(cached_files),
             "cached_files": cached_files,
+            "cached_folders": cached_folders,
+            "protected_paths": sorted(self.protected_paths),
             "manual_tasks": manual_tasks,
             "strm_entries": strm_entries,
             "strm_last_refresh": strm_refreshed,
@@ -4142,8 +4510,17 @@ class AdminHandler(BaseHTTPRequestHandler):
                 )
             elif action == "manual_cancel":
                 res = hub.engine.cancel_manual_job(str((body or {}).get("id") or ""))
+            elif action == "manual_pause":
+                res = hub.engine.pause_manual_job(str((body or {}).get("id") or ""))
+            elif action == "manual_resume":
+                res = hub.engine.resume_manual_job(str((body or {}).get("id") or ""))
             elif action == "manual_delete":
                 res = hub.engine.delete_manual_job(str((body or {}).get("id") or ""))
+            elif action == "cache_protect":
+                res = hub.engine.set_protected(
+                    (body or {}).get("path") or "",
+                    bool((body or {}).get("protected", True)),
+                )
             else:
                 self._json(400, {"error": f"未知操作: {action}"})
                 return

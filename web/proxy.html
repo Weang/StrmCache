@@ -17,18 +17,12 @@
         <div class="sub">网盘挂载缓存工具 · 转发网关 + 剧集预缓存 · v<span id="ver">-</span></div>
       </div>
     </div>
-    <div class="top-actions">
-      <span id="local-ip" class="pill" title="本机局域网 IP">本机 IP: -</span>
-      <span id="health-pill" class="pill">连接中</span>
-      <button id="btn-reload" class="btn ghost small" title="放弃未保存的修改，重新读取配置">重置</button>
-      <button id="btn-save" class="btn primary small">保存并应用<span class="dirty-dot"></span></button>
-    </div>
   </header>
   <nav class="tabs">
     <a class="tab" href="/">首页</a>
     <a class="tab" href="/routes">路由转发</a>
+    <a class="tab" href="/proxy">媒体库反代</a>
     <a class="tab active" href="/proxy">媒体库反代</a>
-    <a class="tab" href="/cache">缓存与预取</a>
   </nav>
 </div>
 
@@ -87,6 +81,10 @@
       </div>
     </details>
   </section>
+  <div class="form-actions">
+    <button id="btn-reload" class="btn ghost small" title="放弃未保存的修改，重新读取配置">重置</button>
+    <button id="btn-save" class="btn primary small">保存并应用<span class="dirty-dot"></span></button>
+  </div>
 </main>
 
 <div id="toast" class="toast"></div>
@@ -106,7 +104,7 @@ function proxyRowHtml(p) {
     <td class="w-sw"><label class="switch"><input type="checkbox" data-f="enabled" ${p.enabled ? 'checked' : ''}><span></span></label></td>
     <td><input class="cell-input" data-f="name" value="${esc(p.name)}" placeholder="名称"></td>
     <td class="w-num"><input class="cell-input num" data-f="listen" type="number" min="1024" max="65535" value="${esc(p.listen)}" placeholder="5303"></td>
-    <td><input class="cell-input wide" data-f="target" value="${esc(p.target)}" placeholder="http://192.168.1.10:8096"></td>
+    <td><input class="cell-input wide" data-f="target" value="${esc(p.target)}" placeholder="http://192.168.1.1:8096"></td>
     <td class="w-kind"><select class="cell-input" data-f="kind">${kindOptions(p.kind || 'emby')}</select></td>
     <td class="w-act"><div class="row-actions"><button class="btn tiny ghost" data-act="test">测试</button><button class="btn tiny danger" data-act="del">删除</button></div></td>
   </tr>`;
@@ -183,7 +181,7 @@ document.addEventListener('click', (e) => {
     let nextPort = 5303;
     while (usedPorts.includes(nextPort) || routePorts.includes(nextPort) || nextPort === META.admin_port) nextPort++;
     body.insertAdjacentHTML('beforeend', proxyRowHtml({
-      name: '新媒体库', listen: nextPort, target: 'http://127.0.0.1:8096', kind: 'emby', enabled: true,
+      name: '新媒体库', listen: nextPort, target: 'http://192.168.1.1:8096', kind: 'emby', enabled: true,
     }));
     markDirty();
     const last = body.lastElementChild;

@@ -61,6 +61,14 @@ function fmtBytes(bytes) {
   if (b >= 1024) return (b / 1024).toFixed(0) + ' KB';
   return b + ' B';
 }
+function fmtSpeed(bps) {
+  if (bps == null) return '-';
+  const b = Number(bps) || 0;
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB/s';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB/s';
+  if (b >= 1024) return (b / 1024).toFixed(0) + ' KB/s';
+  return b.toFixed(0) + ' B/s';
+}
 function fmtTime(ts) {
   if (!ts) return '-';
   const d = new Date(ts * 1000), now = new Date();
@@ -148,33 +156,13 @@ async function saveConfig() {
   }
 }
 
-/* ---------------- overview / topbar ---------------- */
-function setHealth(ok, text) {
-  const pill = $('#health-pill');
-  if (!pill) return;
-  pill.className = 'pill ' + (ok ? 'ok' : 'bad');
-  pill.textContent = text || (ok ? '运行中' : '连接失败');
-}
-function renderTopbar(d) {
-  const localIps = d.local_ips || [];
-  const ipEl = $('#local-ip');
-  if (ipEl) {
-    ipEl.textContent = '本机 IP: ' + (localIps.join(' / ') || '-');
-    ipEl.title = localIps.length ? '本机局域网 IP：' + localIps.join('、') : '未获取到本机 IP';
-  }
-  const listeners = d.listeners || [];
-  const anyBad = listeners.some(l => !l.ok);
-  if (!listeners.length) setHealth(false, '未配置监听');
-  else setHealth(!anyBad, anyBad ? '部分端口异常' : '运行中');
-}
-
+/* ---------------- overview ---------------- */
 async function loadOverview() {
   try {
     const d = await api('/api/overview');
-    renderTopbar(d);
     if (PAGE.onOverview) PAGE.onOverview(d);
   } catch (e) {
-    setHealth(false, '连接失败');
+    // 轮询失败时静默等待下一次
   }
 }
 
@@ -202,7 +190,6 @@ function initPage(page) {
     try {
       await loadConfig();
     } catch (e) {
-      setHealth(false, '连接失败');
       toast(e.message, 'err');
       return;
     }

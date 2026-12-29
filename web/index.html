@@ -17,10 +17,6 @@
         <div class="sub">网盘挂载缓存工具 · 转发网关 + 剧集预缓存 · v<span id="ver">-</span></div>
       </div>
     </div>
-    <div class="top-actions">
-      <span id="local-ip" class="pill" title="本机局域网 IP">本机 IP: -</span>
-      <span id="health-pill" class="pill">连接中</span>
-    </div>
   </header>
   <nav class="tabs">
     <a class="tab active" href="/">首页</a>
@@ -31,26 +27,32 @@
 </div>
 
 <main>
-  <section class="card">
+  <nav class="subtabs" id="home-tabs">
+    <button type="button" class="subtab active" data-pane="tasks">正在拉取的任务</button>
+    <button type="button" class="subtab" data-pane="manual">手动预缓存</button>
+    <button type="button" class="subtab" data-pane="files">已缓存文件</button>
+  </nav>
+
+  <section class="card" id="pane-tasks" data-pane-content="tasks">
     <div class="card-head"><h2>正在拉取的任务</h2></div>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>文件（实际路径）</th>
-            <th style="width:96px">状态</th>
-            <th style="width:240px">拉取进度</th>
-            <th style="width:110px">已缓存</th>
-            <th style="width:150px">来源</th>
+            <th>文件（缓存目录相对路径）</th>
+            <th style="width:120px">已缓存</th>
+            <th style="width:220px">缓存百分比</th>
+            <th style="width:120px">下载速度</th>
+            <th style="width:120px">视频总大小</th>
           </tr>
         </thead>
         <tbody id="task-body"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
       </table>
     </div>
-    <p class="note">播放拉取达到触发进度后会预取下一集；当前文件完成后移出列表，下一集达到阈值后暂停，开始播放时恢复。</p>
+    <p class="note">播放时后台拉满整集，100% 后移出列表；拉到触发进度后预取下一集，达到预取时长阈值也移出列表；开始播放时继续拉满整集。</p>
   </section>
 
-  <section class="card">
+  <section class="card hidden" id="pane-manual" data-pane-content="manual">
     <div class="card-head">
       <h2>手动预缓存</h2>
       <div><button class="btn small primary" id="btn-manual-new">选择文件夹 / STRM 文件</button></div>
@@ -60,11 +62,11 @@
         <thead>
           <tr>
             <th>文件</th>
-            <th style="width:120px">缓存方式</th>
-            <th style="width:220px">进度</th>
-            <th style="width:110px">已缓存</th>
-            <th style="width:96px">状态</th>
-            <th style="width:100px">操作</th>
+            <th style="width:140px">缓存目标</th>
+            <th style="width:200px">缓存进度（已缓存 / 百分比）</th>
+            <th style="width:110px">下载速度</th>
+            <th style="width:90px">状态</th>
+            <th style="width:140px">操作</th>
           </tr>
         </thead>
         <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存文件：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr></tbody>
@@ -73,7 +75,7 @@
     <p class="note">可按文件夹或单个 STRM 文件创建任务，选择全部、百分比或分钟。任务会并行执行并在重启后续传；播放或自动预取接管时会从此列表移除。</p>
   </section>
 
-  <section class="card">
+  <section class="card hidden" id="pane-files" data-pane-content="files">
     <div class="card-head">
       <div>
         <h2>已缓存文件</h2>
@@ -88,6 +90,7 @@
           </svg>
           <span class="usage-size" id="st-cache">-</span>
         </div>
+        <button class="btn small" id="btn-folder-view">文件夹视图</button>
         <button class="btn small danger" id="btn-clear-cache">清空缓存</button>
       </div>
     </div>
@@ -99,17 +102,18 @@
             <th style="width:120px">已缓存</th>
             <th style="width:220px">缓存百分比</th>
             <th style="width:120px">视频总大小</th>
+            <th style="width:150px">缓存锁 <span class="info-tip" data-tip="给文件夹或文件加缓存锁后，缓存空间不足时不会被 LRU 自动淘汰；文件夹加锁对其下所有文件生效。手动「清空缓存」仍会删除全部。">ⓘ</span></th>
           </tr>
         </thead>
-        <tbody id="cached-body"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+        <tbody id="cached-body"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
       </table>
     </div>
-    <p class="note">显示缓存文件的大小与进度。手动删除文件后占用会更新；再次使用时会重新拉取。</p>
+    <p class="note">显示缓存文件的大小与进度；可点「文件夹视图」按文件夹查看占用，并给文件夹或单个文件加「缓存锁」（空间满时不会被自动淘汰，手动清空缓存仍会删除）。</p>
   </section>
-
 </main>
 
 <div id="toast" class="toast"></div>
+<div id="tip-pop" class="tip-pop hidden"></div>
 
 <div id="manual-modal" class="overlay hidden">
   <div class="login-card pick-card">
@@ -138,79 +142,63 @@
   </div>
 </div>
 
+<div id="folder-modal" class="overlay hidden">
+  <div class="login-card pick-card">
+    <div class="login-title">文件夹视图 · 已缓存文件</div>
+    <p>按文件夹查看已缓存大小；缓存锁 <span class="info-tip" data-tip="给文件夹或文件加缓存锁后，缓存空间不足时不会被 LRU 自动淘汰；文件夹加锁对其下所有文件生效。手动「清空缓存」仍会删除全部。">ⓘ</span> 可保护文件夹或文件不被自动淘汰。</p>
+    <div class="pick-pathbar">
+      <button type="button" class="btn ghost" id="folder-up">上级目录</button>
+      <span id="folder-path" class="pick-path">/</span>
+      <button type="button" class="btn ghost" id="folder-close">关闭</button>
+    </div>
+    <div id="folder-list" class="pick-list"></div>
+    <div id="folder-msg" class="login-err"></div>
+  </div>
+</div>
+
 <script src="/common.js"></script>
 <script>
-function renderOverview(d) {
-  const c = d.cache;
-  const used = c.used_bytes || 0;
-  const max = c.max_bytes || 1;
-  const pct = Math.min(100, Math.max(0, used * 100 / max));
-  $('#st-cache').textContent = `${fmtGB(used)} / ${fmtGB(max)}`;
-  const CIRC = 2 * Math.PI * 15;
-  const ring = $('#st-cache-ring');
-  ring.style.strokeDasharray = CIRC.toFixed(2);
-  ring.style.strokeDashoffset = (CIRC * (1 - pct / 100)).toFixed(2);
-  $('#st-cache-pct').textContent = Math.round(pct) + '%';
-  const chip = $('#usage-chip');
-  chip.classList.toggle('near-full', pct >= 95);
-  chip.title = `缓存占用 ${pct.toFixed(1)}% · ${fmtGB(used)} / ${fmtGB(max)}`;
-
-  // 已缓存文件浏览（直接来自缓存目录扫描）
-  const allFiles = c.cached_files || [];
-  $('#cached-count').textContent = `${allFiles.length} 个文件`;
-  const fb = $('#cached-body');
-  if (!allFiles.length) {
-    fb.innerHTML = '<tr><td colspan="4" class="empty">缓存目录中没有视频文件</td></tr>';
-  } else {
-    fb.innerHTML = allFiles.map(f => {
-      const p = Math.max(0, Math.min(100, f.pct || 0));
-      return `<tr>
-        <td><div class="cell-name" style="max-width:420px" title="${esc(f.rel)}">${esc(midTruncate(f.rel || f.name, 52))}</div></td>
-        <td>${fmtBytes(f.size)}</td>
-        <td><div class="mini-bar"><i style="width:${p}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${p.toFixed(1)}%</div></td>
-        <td>${f.total > 0 ? fmtBytes(f.total) : '-'}</td>
-      </tr>`;
-    }).join('');
+/* ---------------- 首页三个模块切换 ---------------- */
+function switchHomePane(pane, push) {
+  const valid = ['tasks', 'manual', 'files'].includes(pane) ? pane : 'tasks';
+  $$('#home-tabs .subtab').forEach(b => b.classList.toggle('active', b.dataset.pane === valid));
+  $$('[data-pane-content]').forEach(s => s.classList.toggle('hidden', s.dataset.paneContent !== valid));
+  if (push !== false) {
+    try { history.replaceState(null, '', valid === 'tasks' ? '/' : '#' + valid); } catch (e) {}
   }
+}
+function initialHomePane() {
+  if (location.hash === '#manual' || location.pathname === '/manual' || location.pathname === '/manual.html') return 'manual';
+  if (location.hash === '#files' || location.pathname === '/files' || location.pathname === '/files.html') return 'files';
+  return 'tasks';
+}
 
-  // 正在拉取的任务（活跃 / 暂停）
-  const pullTasks = c.tasks || [];
+/* ---------------- 正在拉取的任务 ---------------- */
+function renderTasks(d) {
+  const pullTasks = (d.cache && d.cache.tasks) || [];
   const tb = $('#task-body');
   if (!pullTasks.length) {
     tb.innerHTML = '<tr><td colspan="5" class="empty">暂无拉取任务：开始播放或预加载下一集后显示在此处</td></tr>';
   } else {
     tb.innerHTML = pullTasks.map(t => {
-      const st = t.status === 'active'
-        ? '<span class="badge prefetching">活跃</span>'
-        : '<span class="badge failed">暂停</span>';
       const full = t.rel_path || t.name;
       const p = Math.max(0, Math.min(100, t.pct || 0));
-      let detail = `${p.toFixed(1)}%`;
-      if (t.kind === 'playing') {
-        detail += ` · 已拉取 ${fmtBytes(t.pulled_bytes || 0)}`;
-      } else if (t.goal_bytes > 0) {
-        detail += ` · 目标 ${fmtBytes(t.goal_bytes)}`;
-      } else if (t.total_bytes > 0) {
-        detail += ` · 共 ${fmtBytes(t.total_bytes)}`;
-      }
-      let source = esc(t.source || '');
-      if (t.kind === 'playing' && (t.player || t.client)) {
-        source += `<div class="muted" style="font-size:11px" title="${esc(t.player ? t.player + ' · ' + t.client : t.client)}">${esc(midTruncate(t.player || t.client, 14))}</div>`;
-      }
       const err = t.failed_reason ? `<div class="muted" style="font-size:11px" title="${esc(t.failed_reason)}">${esc(midTruncate(t.failed_reason, 34))}</div>` : '';
       return `<tr>
-        <td><div class="cell-name" title="${esc(full)}">${esc(midTruncate(full, 38))}</div>${err}</td>
-        <td>${st}</td>
-        <td><div class="mini-bar"><i style="width:${p}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${detail}</div></td>
-        <td title="只统计已缓存的数据大小（视频总大小 ${fmtBytes(t.total_bytes || 0)}）">${fmtBytes(t.cached_bytes)}</td>
-        <td>${source}</td>
+        <td><div class="cell-name" style="max-width:720px" title="${esc(full)}">${esc(midTruncate(full, 90))}</div>${err}</td>
+        <td>${fmtBytes(t.cached_bytes)}</td>
+        <td><div class="mini-bar"><i style="width:${p}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${p.toFixed(1)}%</div></td>
+        <td>${fmtSpeed(t.speed_bps)}</td>
+        <td>${t.total_bytes > 0 ? fmtBytes(t.total_bytes) : '-'}</td>
       </tr>`;
     }).join('');
   }
+}
 
-  // manual prefetch tasks (per file)
+/* ---------------- 手动预缓存 ---------------- */
+function renderManual(d) {
   const mb = $('#manual-body');
-  const tasks = c.manual_tasks || [];
+  const tasks = (d.cache && d.cache.manual_tasks) || [];
   if (!tasks.length) {
     mb.innerHTML = '<tr><td colspan="6" class="empty">暂无手动预缓存文件：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr>';
   } else {
@@ -218,38 +206,48 @@ function renderOverview(d) {
       let badge;
       if (t.status === 'running') badge = '<span class="badge prefetching">缓存中</span>';
       else if (t.status === 'queued') badge = '<span class="badge warn">等待中</span>';
+      else if (t.status === 'paused') badge = '<span class="badge warn">已暂停</span>';
       else if (t.status === 'done') badge = '<span class="badge complete">已完成</span>';
       else if (t.status === 'cancelled') badge = '<span class="badge idle">已取消</span>';
       else badge = '<span class="badge failed">失败</span>';
-      let mode;
-      if (t.mode === 'percent') mode = `缓存 ${t.value}%`;
-      else if (t.mode === 'minutes') mode = `缓存 ${t.value} 分钟`;
-      else mode = '全部缓存';
+      let targetLabel;
+      if (t.mode === 'percent') targetLabel = `前 ${t.value}%`;
+      else if (t.mode === 'minutes') targetLabel = `前 ${t.value} 分钟`;
+      else targetLabel = '整集全部';
       const p = Math.max(0, Math.min(100, t.pct || 0));
       const rel = t.rel || t.name || '';
       const goal = t.goal_bytes || 0;
       const totalB = t.total_bytes || 0;
-      let prog = `${p.toFixed(1)}%`;
-      if (goal > 0) prog += ` · 目标 ${fmtBytes(goal)}`;
-      else if (totalB > 0) prog += ` · 共 ${fmtBytes(totalB)}`;
+      const targetB = goal > 0 ? goal : totalB;
+      const speed = t.speed_bps || 0;
       const msg = t.error ? `<div class="muted" style="font-size:11px" title="${esc(t.error)}">${esc(midTruncate(t.error, 34))}</div>` : '';
-      const act = (t.status === 'running' || t.status === 'queued')
-        ? `<button class="btn tiny ghost" data-manual-cancel="${esc(t.id)}">取消</button>`
-        : `<button class="btn tiny ghost" data-manual-delete="${esc(t.id)}">移除</button>`;
+      let act = '';
+      if (t.status === 'running' || t.status === 'queued') {
+        act = `<button class="btn tiny ghost" data-manual-pause="${esc(t.id)}">暂停</button> <button class="btn tiny ghost" data-manual-cancel="${esc(t.id)}">取消</button>`;
+      } else if (t.status === 'paused') {
+        act = `<button class="btn tiny ghost" data-manual-resume="${esc(t.id)}">继续</button> <button class="btn tiny ghost" data-manual-delete="${esc(t.id)}">移除</button>`;
+      } else {
+        act = `<button class="btn tiny ghost" data-manual-delete="${esc(t.id)}">移除</button>`;
+      }
+      const targetText = targetB > 0 ? fmtBytes(targetB) : '-';
+      const progressTip = `已缓存 ${fmtBytes(t.cached_bytes)}${totalB > 0 ? '（视频总大小 ' + fmtBytes(totalB) + '）' : ''}`;
       return `<tr>
-        <td><div class="cell-name" style="max-width:320px" title="${esc(rel)}">${esc(midTruncate(rel, 42))}</div>${msg}</td>
-        <td>${esc(mode)}</td>
-        <td><div class="mini-bar"><i style="width:${p}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${prog}</div></td>
-        <td title="只统计已缓存的数据大小${totalB > 0 ? '（视频总大小 ' + fmtBytes(totalB) + '）' : ''}">${fmtBytes(t.cached_bytes)}</td>
+        <td><div class="cell-name" style="max-width:600px" title="${esc(rel)}">${esc(midTruncate(rel, 76))}</div>${msg}</td>
+        <td title="缓存目标：${esc(targetLabel)}${targetB > 0 ? '（' + fmtBytes(targetB) + '）' : ''}"><strong class="goal-size">${targetText}</strong><div class="muted" style="font-size:11px">${esc(targetLabel)}</div></td>
+        <td title="${esc(progressTip)}">
+          <div><strong>${fmtBytes(t.cached_bytes)}</strong></div>
+          <div class="mini-bar"><i style="width:${p}%"></i></div>
+          <div class="progress-meta"><span class="pct-text">${p.toFixed(1)}%</span></div>
+        </td>
+        <td>${speed > 0 ? fmtSpeed(speed) : '-'}</td>
         <td>${badge}</td>
         <td>${act}</td>
       </tr>`;
     }).join('');
   }
-
 }
 
-/* ---------------- manual prefetch picker ---------------- */
+/* ---------------- 手动预缓存选择器 ---------------- */
 let MANUAL_PATH = '';
 let MANUAL_PARENT = null;
 let MANUAL_FILE = '';
@@ -344,12 +342,131 @@ async function startManualCache() {
   }
 }
 
+/* ---------------- 已缓存文件 ---------------- */
+let LAST_OVERVIEW = null;
+let FOLDER_PATH = '';
+let FOLDER_OPEN = false;
+
+function protectBtn(path, effective, paths) {
+  const direct = paths.includes(path);
+  if (direct) return `<button class="btn tiny" data-protect-path="${esc(path)}" data-protect-next="0" title="点击解除缓存锁">已锁定</button>`;
+  if (effective) return `<span class="muted" style="font-size:12px" title="上级文件夹已加锁">随上级锁定</span>`;
+  return `<button class="btn tiny ghost" data-protect-path="${esc(path)}" data-protect-next="1" title="缓存空间不足时不会被自动淘汰">加锁</button>`;
+}
+
+function renderFolderView() {
+  const c = (LAST_OVERVIEW && LAST_OVERVIEW.cache) || {};
+  const folders = c.cached_folders || [];
+  const files = c.cached_files || [];
+  const paths = c.protected_paths || [];
+  const cur = FOLDER_PATH;
+  const subs = folders.filter(f => f.parent === cur);
+  const directFiles = files.filter(f => {
+    const parts = String(f.rel || '').split('/');
+    parts.pop();
+    return parts.join('/') === cur;
+  });
+  const rows = [];
+  subs.forEach(f => {
+    rows.push(`<div class="folder-row">
+      <span class="pick-kind">文件夹</span>
+      <span class="pick-name" title="${esc(f.path)}">${esc(f.name)}</span>
+      <span class="folder-size">${fmtBytes(f.size)}<span class="muted" style="font-size:11px"> · ${f.files} 个文件</span></span>
+      <button class="btn tiny ghost" data-folder-open="${esc(f.path)}">查看</button>
+      ${protectBtn(f.path, f.protected, paths)}
+    </div>`);
+  });
+  directFiles.forEach(f => {
+    rows.push(`<div class="folder-row">
+      <span class="pick-kind">文件</span>
+      <span class="pick-name" title="${esc(f.rel)}">${esc(f.name)}</span>
+      <span class="folder-size">${fmtBytes(f.size)}<span class="muted" style="font-size:11px"> · ${(f.pct || 0).toFixed(1)}%</span></span>
+      ${protectBtn(f.rel, f.protected, paths)}
+    </div>`);
+  });
+  if (!rows.length) {
+    rows.push('<div class="muted" style="padding:14px;font-size:14px">该文件夹下没有已缓存文件</div>');
+  }
+  $('#folder-path').textContent = '/' + cur;
+  $('#folder-up').disabled = !cur;
+  const html = rows.join('');
+  if ($('#folder-list').innerHTML !== html) $('#folder-list').innerHTML = html;
+}
+
+function renderCachedFiles(d) {
+  const c = d.cache || {};
+  const paths = c.protected_paths || [];
+  const used = c.used_bytes || 0;
+  const max = c.max_bytes || 1;
+  const pct = Math.min(100, Math.max(0, used * 100 / max));
+  $('#st-cache').textContent = `${fmtGB(used)} / ${fmtGB(max)}`;
+  const CIRC = 2 * Math.PI * 15;
+  const ring = $('#st-cache-ring');
+  ring.style.strokeDasharray = CIRC.toFixed(2);
+  ring.style.strokeDashoffset = (CIRC * (1 - pct / 100)).toFixed(2);
+  $('#st-cache-pct').textContent = Math.round(pct) + '%';
+  const chip = $('#usage-chip');
+  chip.classList.toggle('near-full', pct >= 95);
+  chip.title = `缓存占用 ${pct.toFixed(1)}% · ${fmtGB(used)} / ${fmtGB(max)}`;
+
+  const allFiles = c.cached_files || [];
+  $('#cached-count').textContent = `${allFiles.length} 个文件`;
+  const fb = $('#cached-body');
+  if (!allFiles.length) {
+    fb.innerHTML = '<tr><td colspan="5" class="empty">缓存目录中没有视频文件</td></tr>';
+  } else {
+    fb.innerHTML = allFiles.map(f => {
+      const p = Math.max(0, Math.min(100, f.pct || 0));
+      return `<tr>
+        <td><div class="cell-name" style="max-width:720px" title="${esc(f.rel)}">${esc(midTruncate(f.rel || f.name, 90))}</div></td>
+        <td>${fmtBytes(f.size)}</td>
+        <td><div class="mini-bar"><i style="width:${p}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${p.toFixed(1)}%</div></td>
+        <td>${f.total > 0 ? fmtBytes(f.total) : '-'}</td>
+        <td>${protectBtn(f.rel, f.protected, paths)}</td>
+      </tr>`;
+    }).join('');
+  }
+  if (FOLDER_OPEN) renderFolderView();
+}
+
+function renderOverview(d) {
+  LAST_OVERVIEW = d;
+  renderTasks(d);
+  renderManual(d);
+  renderCachedFiles(d);
+}
+
+/* ---------------- 事件 ---------------- */
+function showTip(el) {
+  const pop = $('#tip-pop');
+  pop.textContent = el.dataset.tip || '';
+  pop.classList.remove('hidden');
+  const r = el.getBoundingClientRect();
+  const w = pop.offsetWidth, h = pop.offsetHeight;
+  const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+  let top = r.bottom + 8;
+  if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 8);
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+}
+document.addEventListener('mouseover', (e) => {
+  const t = e.target.closest('[data-tip]');
+  if (t) showTip(t);
+});
+document.addEventListener('mouseout', (e) => {
+  const t = e.target.closest('[data-tip]');
+  if (t && (!e.relatedTarget || !t.contains(e.relatedTarget))) $('#tip-pop').classList.add('hidden');
+});
+window.addEventListener('scroll', () => $('#tip-pop').classList.add('hidden'), true);
+
 $('#manual-mode').addEventListener('change', manualModeState);
 $('#manual-value').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); startManualCache(); }
 });
 
 document.addEventListener('click', async (e) => {
+  const tab = e.target.closest('#home-tabs .subtab');
+  if (tab) { switchHomePane(tab.dataset.pane); return; }
   if (e.target.closest('#btn-manual-new')) {
     MANUAL_FILE = '';
     $('#manual-mode').value = 'full';
@@ -374,6 +491,24 @@ document.addEventListener('click', async (e) => {
     updateManualSelection();
     return;
   }
+  const pauseBtn = e.target.closest('[data-manual-pause]');
+  if (pauseBtn) {
+    try {
+      await api('/api/action', { method: 'POST', body: { action: 'manual_pause', id: pauseBtn.dataset.manualPause } });
+      toast('已暂停任务，已缓存数据保留', 'ok');
+      await loadOverview();
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
+  const resumeBtn = e.target.closest('[data-manual-resume]');
+  if (resumeBtn) {
+    try {
+      await api('/api/action', { method: 'POST', body: { action: 'manual_resume', id: resumeBtn.dataset.manualResume } });
+      toast('已继续任务，从已缓存位置续传', 'ok');
+      await loadOverview();
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
   const cancelBtn = e.target.closest('[data-manual-cancel]');
   if (cancelBtn) {
     try {
@@ -391,8 +526,47 @@ document.addEventListener('click', async (e) => {
     } catch (err) { toast(err.message, 'err'); }
     return;
   }
+  if (e.target.closest('#btn-folder-view')) {
+    FOLDER_PATH = '';
+    FOLDER_OPEN = true;
+    renderFolderView();
+    $('#folder-msg').textContent = '';
+    $('#folder-modal').classList.remove('hidden');
+    return;
+  }
+  if (e.target.closest('#folder-close')) {
+    FOLDER_OPEN = false;
+    $('#folder-modal').classList.add('hidden');
+    return;
+  }
+  if (e.target.closest('#folder-up')) {
+    if (FOLDER_PATH) {
+      const parts = FOLDER_PATH.split('/');
+      parts.pop();
+      FOLDER_PATH = parts.join('/');
+      renderFolderView();
+    }
+    return;
+  }
+  const folderOpen = e.target.closest('[data-folder-open]');
+  if (folderOpen) {
+    FOLDER_PATH = folderOpen.dataset.folderOpen;
+    renderFolderView();
+    return;
+  }
+  const protectBtnEl = e.target.closest('[data-protect-path]');
+  if (protectBtnEl) {
+    const path = protectBtnEl.dataset.protectPath;
+    const next = protectBtnEl.dataset.protectNext === '1';
+    try {
+      await api('/api/action', { method: 'POST', body: { action: 'cache_protect', path, protected: next } });
+      toast(next ? '已加缓存锁，空间满时不会自动淘汰' : '已解除缓存锁', 'ok');
+      await loadOverview();
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
   if (e.target.closest('#btn-clear-cache')) {
-    if (!confirm('确定清空所有已缓存的剧集文件？正在进行的预取也会停止。')) return;
+    if (!confirm('确定清空所有已缓存的剧集文件（含已加缓存锁的文件）？正在进行的预取也会停止。')) return;
     try {
       const d = await api('/api/action', { method: 'POST', body: { action: 'clear_cache' } });
       toast(`缓存已清空（${d.result.removed_files} 个文件）`, 'ok');
@@ -402,6 +576,7 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+switchHomePane(initialHomePane(), false);
 initPage({ onOverview: renderOverview, pollMs: 1000 });
 </script>
 </body>

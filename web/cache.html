@@ -17,12 +17,6 @@
         <div class="sub">网盘挂载缓存工具 · 转发网关 + 剧集预缓存 · v<span id="ver">-</span></div>
       </div>
     </div>
-    <div class="top-actions">
-      <span id="local-ip" class="pill" title="本机局域网 IP">本机 IP: -</span>
-      <span id="health-pill" class="pill">连接中</span>
-      <button id="btn-reload" class="btn ghost small" title="放弃未保存的修改，重新读取配置">重置</button>
-      <button id="btn-save" class="btn primary small">保存并应用<span class="dirty-dot"></span></button>
-    </div>
   </header>
   <nav class="tabs">
     <a class="tab" href="/">首页</a>
@@ -33,38 +27,10 @@
 </div>
 
 <main>
-  <div class="muted" id="cache-state-label" style="font-size:12px; padding:0 2px"></div>
-
   <section class="card group" id="group-cache" data-dirty>
     <div class="card-head">
       <h2>播放缓存</h2>
-      <span class="muted" style="font-size:12px">按播放器请求被动缓存，不额外占用播放请求资源</span>
-    </div>
-    <div class="form-grid">
-      <div class="field">
-        <label>缓存开关</label>
-        <div class="setting-line">
-          <label class="switch"><input type="checkbox" id="c-enabled"><span></span></label>
-          <div><div class="txt">启用播放缓存</div><div class="desc">关闭后播放请求直接透传到源站</div></div>
-        </div>
-      </div>
-      <div class="field">
-        <label>播放路径前缀</label>
-        <input class="input" id="c-playprefix" type="text" spellcheck="false" placeholder="/api/strm/play/">
-        <div class="hint">命中该前缀的请求，以及 Emby/Jellyfin/飞牛的播放流地址，才计入播放缓存与下一集预取</div>
-      </div>
-      <div class="field">
-        <label>缓存上限（GB）</label>
-        <input class="input" id="c-maxgb" type="number" min="1" max="10000" step="1">
-        <div class="hint">超过上限时按最早访问顺序（LRU）淘汰，或由用户手动清空</div>
-      </div>
-    </div>
-  </section>
-
-  <section class="card group" id="group-storage" data-dirty>
-    <div class="card-head">
-      <h2>存储与 STRM 索引</h2>
-      <span class="muted" style="font-size:12px">缓存文件夹只放视频文件，JSON 元数据保存在应用 data 目录</span>
+      <span class="muted" style="font-size:12px">默认开启；播放开始后后台把整集拉满到 100%，缓存文件保留</span>
     </div>
     <div class="form-grid">
       <div class="field span2">
@@ -73,12 +39,24 @@
         <div class="hint" id="dir-hint">更改目录不会移动旧文件；缓存按 STRM 目录结构保存为实际视频路径与文件名。</div>
       </div>
       <div class="field">
-        <label>STRM 索引定时刷新</label>
-        <div class="setting-line">
-          <label class="switch"><input type="checkbox" id="c-strm-auto"><span></span></label>
-          <div><div class="txt">每 5 分钟自动重建</div><div class="desc">关闭后仅在启动时和手动重建时刷新</div></div>
-        </div>
+        <label>缓存上限（GB）</label>
+        <input class="input" id="c-maxgb" type="number" min="1" max="10000" step="1">
+        <div class="hint">超过上限时按最早访问顺序（LRU）淘汰，或由用户手动清空</div>
       </div>
+      <div class="field span3">
+        <label>播放路径前缀</label>
+        <input class="input" id="c-playprefix" type="text" spellcheck="false" placeholder="/api/strm/play/">
+        <div class="hint">命中该前缀的请求，以及 Emby/Jellyfin/飞牛的播放流地址，才计入播放缓存与下一集预取</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card group" id="group-strm" data-dirty>
+    <div class="card-head">
+      <h2>STRM 索引</h2>
+      <span class="muted" style="font-size:12px">用于定位下一集与生成缓存文件的真实路径，只读挂载即可</span>
+    </div>
+    <div class="form-grid">
       <div class="field span3">
         <label>STRM 索引目录</label>
         <div style="display:flex; gap:8px; flex-wrap:wrap">
@@ -86,22 +64,29 @@
           <button type="button" class="btn" id="btn-pick-strm">选择文件夹</button>
           <button type="button" class="btn ghost" id="btn-refresh-strm">重建 STRM 索引</button>
         </div>
-        <div class="hint">用于定位「下一集」以及生成缓存文件的真实路径，只读挂载即可；修改目录后保存，或点击「重建 STRM 索引」立即重新扫描</div>
+        <div class="hint">修改目录后保存，或点击「重建 STRM 索引」立即重新扫描</div>
+      </div>
+      <div class="field span3">
+        <label>STRM 索引定时刷新</label>
+        <div class="setting-line">
+          <label class="switch"><input type="checkbox" id="c-strm-auto"><span></span></label>
+          <div><div class="txt">每 5 分钟自动重建</div><div class="desc">关闭后仅在启动时和手动重建时刷新</div></div>
+        </div>
       </div>
     </div>
   </section>
 
   <section class="card group" id="group-prefetch" data-dirty>
     <div class="card-head">
-      <h2>下一集预取</h2>
-      <span class="muted" style="font-size:12px">按 StrmCache 实际拉取进度触发，预取到阈值后暂停等待播放</span>
+      <h2>下一集预取与手动预缓存</h2>
+      <span class="muted" style="font-size:12px">按 StrmCache 实际拉取进度触发下一集预取，手动任务按并行数量同时缓存</span>
     </div>
     <div class="form-grid">
       <div class="field">
         <label>预取开关</label>
         <div class="setting-line">
           <label class="switch"><input type="checkbox" id="c-prefetch"><span></span></label>
-          <div><div class="txt">触发后预取下一集</div><div class="desc">按 STRM 目录顺序查找同目录/下一季</div></div>
+          <div><div class="txt">触发后预取下一集</div><div class="desc">按 STRM 季/集号查找同季/下一季</div></div>
         </div>
       </div>
       <div class="field">
@@ -112,17 +97,8 @@
       <div class="field">
         <label>预取时长阈值（分钟）</label>
         <input class="input" id="c-pf-min" type="number" min="0" max="720" step="1">
-        <div class="hint">下一集取到该时长后显示为「暂停」，开始播放时转为「活跃」（0 = 不限制）</div>
+        <div class="hint">下一集取到该时长后停止并移出「正在拉取的任务」，缓存文件保留（0 = 拉满整集）</div>
       </div>
-    </div>
-  </section>
-
-  <section class="card group" id="group-manual" data-dirty>
-    <div class="card-head">
-      <h2>手动预缓存</h2>
-      <span class="muted" style="font-size:12px">控制首页手动预缓存任务的并发数</span>
-    </div>
-    <div class="form-grid">
       <div class="field">
         <label>并行缓存数量</label>
         <input class="input" id="c-parallel" type="number" min="1" max="16" step="1">
@@ -135,10 +111,10 @@
       </div>
     </div>
   </section>
-
-  <p class="note">
-    首页显示播放与预取任务；下一集达到阈值后暂停，开始播放时恢复。缓存文件按 STRM 相对路径保存，元数据存放在应用 data 目录。
-  </p>
+  <div class="form-actions">
+    <button id="btn-reload" class="btn ghost small" title="放弃未保存的修改，重新读取配置">重置</button>
+    <button id="btn-save" class="btn primary small">保存并应用<span class="dirty-dot"></span></button>
+  </div>
 </main>
 
 <div id="toast" class="toast"></div>
@@ -167,7 +143,6 @@ function setVal(sel, v) { const el = $(sel); if (el) el.value = v == null ? '' :
 
 function renderConfigForm(cfg) {
   const c = cfg.cache;
-  $('#c-enabled').checked = !!c.enabled;
   $('#c-prefetch').checked = !!c.prefetch_next;
   $('#c-strm-auto').checked = c.strm_auto_refresh == null ? true : !!c.strm_auto_refresh;
   setVal('#c-trigger', c.trigger_percent);
@@ -179,7 +154,6 @@ function renderConfigForm(cfg) {
   setVal('#c-playprefix', c.play_prefix);
   const roots = (META.allowed_cache_roots || []).join('、') || '/vol00/CACHE_DISK';
   $('#dir-hint').textContent = `必须位于允许目录下：${roots}（可写）；更改目录不会移动旧文件，缓存按 STRM 相对路径保存`;
-  $('#cache-state-label').textContent = `缓存${c.enabled ? '开启' : '关闭'} · 下一集预取${c.prefetch_next ? '开启' : '关闭'} · 触发 ${c.trigger_percent}% · 预取阈值 ${c.prefetch_minutes == null ? 3 : c.prefetch_minutes} 分钟 · 并行 ${c.parallel_caches == null ? 2 : c.parallel_caches}`;
   setDirty(false);
 }
 
@@ -192,7 +166,7 @@ function numVal(sel, label) {
 function collectCache() {
   return {
     cache: {
-      enabled: $('#c-enabled').checked,
+      enabled: true,
       prefetch_next: $('#c-prefetch').checked,
       strm_auto_refresh: $('#c-strm-auto').checked,
       trigger_percent: numVal('#c-trigger', '触发进度'),
