@@ -231,3 +231,46 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:104px} td.w-sw{wid
   .pick-controls{grid-template-columns:1fr 120px}
   .pick-controls label{grid-column:1 / -1}
 }
+
+/* Readability and page hierarchy */
+body{font-size:16px; line-height:1.65}
+.topbar{padding:15px 24px}
+.title{font-size:19px}
+.sub{font-size:13px}
+.tabs{max-width:1240px; gap:6px}
+.tab{font-size:15px; padding:11px 15px}
+main{max-width:1240px; padding:24px 20px 48px; gap:20px}
+.card{padding:22px 24px; border-radius:16px}
+.card-head{margin-bottom:16px; gap:14px}
+.card-head h2{font-size:19px}
+.btn{font-size:14px; padding:10px 16px}
+.btn.small{font-size:13px; padding:8px 12px}
+.btn.tiny{font-size:13px; padding:6px 10px}
+table{font-size:15px}
+th{font-size:13px; padding:10px 12px}
+td{padding:11px 12px}
+.cell-input,.field .input{font-size:15px; padding:10px 12px}
+.field label{font-size:14px}
+.field .hint{font-size:13px; line-height:1.55}
+.setting-line .txt{font-size:15px}
+.setting-line .desc{font-size:13px}
+.note{font-size:14px; line-height:1.65; margin-top:12px}
+.empty{font-size:14px}
+.badge{font-size:12px; padding:4px 9px}
+.mini-bar{height:7px}
+.guide{font-size:14px; line-height:1.75}
+.guide summary{cursor:pointer; color:var(--accent); font-size:14px; font-weight:650; padding:4px 0; list-style:none}
+.guide summary::-webkit-details-marker{display:none}
+.guide summary::before{content:'＋'; display:inline-block; margin-right:8px}
+.guide[open] summary{margin-bottom:12px}
+.guide[open] summary::before{content:'−'}
+@media(max-width:560px){
+  body{font-size:15px}
+  .topbar{padding:11px 14px}
+  .title{font-size:17px}
+  main{padding:16px 12px 36px; gap:14px}
+  .card{padding:17px 16px; border-radius:14px}
+  .card-head h2{font-size:17px}
+  .tab{font-size:14px}
+  .note{font-size:13px}
+}

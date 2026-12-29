@@ -52,7 +52,7 @@
         <tbody id="routes-body"></tbody>
       </table>
     </div>
-    <div class="guide">
+    <details class="guide"><summary>查看配置说明与示例</summary>
       <p><b>这是干什么用的？</b> 简单说，就是给 STRM 里的播放地址「换个门牌号」。LitePan 生成的 STRM 文件里写的是 LitePan 自己的播放地址；把地址换成 StrmCache 的端口后，播放器拿视频时就会先经过 StrmCache——已经有缓存的分块直接从本地秒开，没有的再向 LitePan 拉取并顺手存下来，看到 80% 还会自动预加载下一集。</p>
 
       <h3>以 LitePan（爆米花）为例，这一页怎么填</h3>
@@ -83,7 +83,7 @@
           <li>端口不能与管理端口 <code>5210</code>、其他路由或「媒体库反代」重复；本模块为整站转发（路径前缀固定 <code>/</code>），添加的路由默认参与播放缓存，是否写入缓存由「缓存与预取」里的「播放路径前缀」（默认 <code>/api/strm/play/</code>）判定，LitePan 的播放地址可直接命中。</li>
         </ul>
       </div>
-    </div>
+    </details>
   </section>
 </main>
 

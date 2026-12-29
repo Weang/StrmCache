@@ -53,7 +53,7 @@
         <tbody id="proxy-body"></tbody>
       </table>
     </div>
-    <div class="guide">
+    <details class="guide"><summary>查看配置说明与示例</summary>
       <p><b>这是干什么用的？</b> 从「剧集 / 海报墙」点开一集时，播放器拿到的是媒体库转出来的播放地址，不会主动经过 STRM 路由的 <code>5302</code> 端口，所以之前直接打开 STRM 缓存过的视频，从剧集入口打开却用不上缓存。这一页让 StrmCache 顶在媒体库前面：把播放器的媒体库地址改成 StrmCache 的端口，播放流就会先过一遍缓存，<b>和直接打开 STRM 共用同一份缓存</b>，预览进度到 80% 同样会预加载下一集。媒体库本身不用做任何改动。</p>
 
       <h3>以飞牛影视为例，这一页怎么填</h3>
@@ -85,7 +85,7 @@
           <li>端口不能与管理端口 <code>5210</code>、其他路由或反代重复；飞牛影视里本地磁盘的普通视频（非 STRM）会带着认证信息原样透传，不会写入缓存。</li>
         </ul>
       </div>
-    </div>
+    </details>
   </section>
 </main>
 
