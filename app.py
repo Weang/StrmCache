@@ -3111,6 +3111,7 @@ class Engine:
         task.setdefault("mode", "full")
         task.setdefault("value", 0)
         task.setdefault("source", "")
+        task.setdefault("batch", "")
         task.setdefault("url_path", "")
         task.setdefault("target", "")
         task.setdefault("key", "")
@@ -3132,6 +3133,8 @@ class Engine:
         task["_stop"] = threading.Event()
         task["_running"] = False
         task["_thread"] = None
+        task["_run_id"] = None
+        task["_run_seq"] = int(task.get("_run_seq") or 0)
         return task
 
     def _load_manual_jobs(self):
@@ -3198,6 +3201,10 @@ class Engine:
                         nt = self._normalize_manual_task(t)
                         if nt:
                             tasks.append(nt)
+        for t in tasks:
+            if not t.get("batch"):
+                # 兼容旧版本没有分组字段的任务：同一次创建（id 前缀相同）归为同一组
+                t["batch"] = "legacy-" + str(t.get("id") or "").split("-", 1)[0]
         with self.lock:
             for t in tasks:
                 ent = self.cache.get(t.get("key") or "")
@@ -3205,11 +3212,13 @@ class Engine:
                     t["cached"] = int(ent.bytes_done)
         with self.jobs_lock:
             self.manual_tasks = tasks
-            if migrated or any(t.get("status") == "queued" for t in tasks):
+            pruned = self._prune_done_batches_locked()
+            if migrated or pruned or any(t.get("status") == "queued" for t in tasks):
                 self._save_jobs_locked()
-        if tasks:
-            pend = sum(1 for t in tasks if t.get("status") == "queued")
-            log.info("手动预缓存任务已加载: %d 个文件（%d 个继续执行）", len(tasks), pend)
+            tasks_left = list(self.manual_tasks)
+        if tasks_left:
+            pend = sum(1 for t in tasks_left if t.get("status") == "queued")
+            log.info("手动预缓存任务已加载: %d 个文件（%d 个继续执行）", len(tasks_left), pend)
         self._schedule_manual_tasks()
 
     def _schedule_manual_tasks(self):
@@ -3225,8 +3234,13 @@ class Engine:
                 if t.get("_running") or t.get("status") != "queued":
                     continue
                 t["_running"] = True
+                if t.get("_stop") is None:
+                    t["_stop"] = threading.Event()
+                seq = int(t.get("_run_seq") or 0) + 1
+                t["_run_seq"] = seq
+                t["_run_id"] = seq
                 th = threading.Thread(
-                    target=self._manual_worker, args=(t,),
+                    target=self._manual_worker, args=(t, seq),
                     name=f"manual-{str(t.get('id'))[-6:]}", daemon=True,
                 )
                 t["_thread"] = th
@@ -3234,6 +3248,25 @@ class Engine:
                 active += 1
         for th in started:
             th.start()
+
+    @staticmethod
+    def _batch_of(task: dict) -> str:
+        return str(task.get("batch") or ("legacy-" + str(task.get("id") or "").split("-", 1)[0]))
+
+    def _prune_done_batches_locked(self) -> int:
+        """移除所有文件均已完成的分组（任务完成后直接移出列表）。调用方需持有 jobs_lock。"""
+        groups: dict[str, list[dict]] = {}
+        for t in self.manual_tasks:
+            groups.setdefault(self._batch_of(t), []).append(t)
+        drop = {bid for bid, ts in groups.items() if ts and all(t.get("status") == "done" for t in ts)}
+        if not drop:
+            return 0
+        before = len(self.manual_tasks)
+        self.manual_tasks = [t for t in self.manual_tasks if self._batch_of(t) not in drop]
+        return before - len(self.manual_tasks)
+
+    def _batch_tasks_locked(self, batch_id: str) -> list[dict]:
+        return [t for t in self.manual_tasks if self._batch_of(t) == batch_id]
 
     def _detach_manual_for_key(self, key: str, reason: str = "", stop: bool = True) -> bool:
         """把某个文件移出手动预缓存列表（数据保留）。用于开始播放或自动预取接管。"""
@@ -3248,6 +3281,7 @@ class Engine:
                 for t in matched:
                     if t.get("status") == "running" and t.get("_stop") is not None:
                         t["_stop"].set()
+            self._prune_done_batches_locked()
             self._save_jobs_locked()
         if reason:
             log.info("%s，移出手动预缓存: %s", reason, matched[0].get("rel", ""))
@@ -3263,6 +3297,7 @@ class Engine:
             if not matched:
                 return "none"
             self.manual_tasks = [t for t in self.manual_tasks if t.get("key") != key]
+            self._prune_done_batches_locked()
             self._save_jobs_locked()
         res = "start"
         with self.lock:
@@ -3432,6 +3467,7 @@ class Engine:
         source_rel = "" if rel_real == "." else rel_real
         created: list[dict] = []
         with self.jobs_lock:
+            batch_id = self._new_task_id(now)
             for it in items:
                 key = it.get("key") or ""
                 if key:
@@ -3442,6 +3478,7 @@ class Engine:
                         self.manual_tasks = [t for t in self.manual_tasks if t.get("key") != key]
                 task = {
                     "id": self._new_task_id(now),
+                    "batch": batch_id,
                     "rel": it["rel"],
                     "name": os.path.basename(it["rel"]),
                     "url_path": it.get("url_path", ""),
@@ -3460,12 +3497,15 @@ class Engine:
                     "_stop": threading.Event(),
                     "_running": False,
                     "_thread": None,
+                    "_run_id": None,
+                    "_run_seq": 0,
                 }
                 created.append(task)
             if not created:
                 raise ConfigError("所选文件已在手动预缓存列表中")
             self.manual_tasks.extend(created)
-            # 已完成/已取消的历史记录最多保留 200 条
+            self._prune_done_batches_locked()
+            # 已取消/失败的记录最多保留 200 条（已完成分组会自动移出）
             finished = [t for t in self.manual_tasks if t.get("status") in ("done", "cancelled", "failed")]
             if len(finished) > 200:
                 drop = {id(t) for t in finished[: len(finished) - 200]}
@@ -3475,7 +3515,7 @@ class Engine:
                  source_rel or "/", mode, value, len(created))
         self._schedule_manual_tasks()
         with self.jobs_lock:
-            return {"count": len(created), "tasks": [self._task_public(t) for t in created]}
+            return {"count": len(created), "batch": batch_id, "tasks": [self._task_public(t) for t in created]}
 
     def cancel_manual_job(self, task_id: str) -> dict:
         with self.jobs_lock:
@@ -3485,6 +3525,7 @@ class Engine:
             st = task.get("status")
             if st in ("queued", "paused"):
                 task["_paused"] = False
+                task["_run_id"] = None
                 task["status"] = "cancelled"
                 task["error"] = ""
                 task["updated"] = time.time()
@@ -3523,9 +3564,8 @@ class Engine:
                 raise ConfigError("仅可继续已暂停的任务")
             task["_paused"] = False
             task["status"] = "queued"
-            ev = task.get("_stop")
-            if ev is not None:
-                ev.clear()
+            task["_run_id"] = None  # 使仍在退出的旧线程结果失效
+            task["_stop"] = threading.Event()  # 每次续传使用全新的停止事件
             task["updated"] = time.time()
             self._save_jobs_locked()
             running = bool(task.get("_running"))
@@ -3543,20 +3583,115 @@ class Engine:
             if task.get("status") in ("queued", "running", "paused"):
                 raise ConfigError("任务仍在进行，请先取消")
             self.manual_tasks = [t for t in self.manual_tasks if t.get("id") != task_id]
+            self._prune_done_batches_locked()
             self._save_jobs_locked()
         return {"id": task_id}
 
-    def _manual_worker(self, task: dict):
-        stop = task.get("_stop")
+    # ---- 按「添加任务」分组整体暂停 / 继续 / 取消 / 移除
+    def pause_manual_batch(self, batch_id: str) -> dict:
+        if not batch_id:
+            raise ConfigError("任务不存在")
+        changed = 0
         with self.jobs_lock:
-            if self.shutting_down or task not in self.manual_tasks or task.get("status") != "queued":
-                task["_running"] = False
-                return
-            task["status"] = "running"
-            task["error"] = ""
-            task["updated"] = time.time()
+            tasks = self._batch_tasks_locked(batch_id)
+            if not tasks:
+                raise ConfigError("任务不存在")
+            for t in tasks:
+                if t.get("status") in ("queued", "running"):
+                    t["_paused"] = True
+                    t["status"] = "paused"
+                    ev = t.get("_stop")
+                    if ev is not None:
+                        ev.set()
+                    t["updated"] = time.time()
+                    changed += 1
+            if not changed:
+                raise ConfigError("任务已暂停或已结束")
             self._save_jobs_locked()
+        return {"batch": batch_id, "count": changed}
+
+    def resume_manual_batch(self, batch_id: str) -> dict:
+        if not batch_id:
+            raise ConfigError("任务不存在")
+        changed = 0
+        with self.jobs_lock:
+            tasks = self._batch_tasks_locked(batch_id)
+            if not tasks:
+                raise ConfigError("任务不存在")
+            for t in tasks:
+                if t.get("status") == "paused":
+                    t["_paused"] = False
+                    t["status"] = "queued"
+                    t["_run_id"] = None  # 旧线程结果失效，由新一次运行接管
+                    t["_stop"] = threading.Event()
+                    t["updated"] = time.time()
+                    changed += 1
+            if not changed:
+                raise ConfigError("没有已暂停的任务")
+            self._save_jobs_locked()
+        self._schedule_manual_tasks()
+        return {"batch": batch_id, "count": changed}
+
+    def cancel_manual_batch(self, batch_id: str) -> dict:
+        if not batch_id:
+            raise ConfigError("任务不存在")
+        changed = 0
+        with self.jobs_lock:
+            tasks = self._batch_tasks_locked(batch_id)
+            if not tasks:
+                raise ConfigError("任务不存在")
+            for t in tasks:
+                st = t.get("status")
+                if st in ("queued", "paused"):
+                    t["_paused"] = False
+                    t["_run_id"] = None
+                    t["status"] = "cancelled"
+                    t["error"] = ""
+                    t["updated"] = time.time()
+                    changed += 1
+                elif st == "running":
+                    t["_paused"] = False
+                    ev = t.get("_stop")
+                    if ev is not None:
+                        ev.set()
+                    t["updated"] = time.time()
+                    changed += 1
+            if not changed:
+                raise ConfigError("没有可取消的任务")
+            self._save_jobs_locked()
+        return {"batch": batch_id, "count": changed}
+
+    def delete_manual_batch(self, batch_id: str) -> dict:
+        if not batch_id:
+            raise ConfigError("任务不存在")
+        with self.jobs_lock:
+            tasks = self._batch_tasks_locked(batch_id)
+            if not tasks:
+                raise ConfigError("任务不存在")
+            if any(t.get("status") in ("queued", "running") for t in tasks):
+                raise ConfigError("任务仍在进行，请先取消")
+            for t in tasks:
+                t["_run_id"] = None
+                t["_paused"] = False
+                ev = t.get("_stop")
+                if ev is not None:
+                    ev.set()
+            self.manual_tasks = [t for t in self.manual_tasks if self._batch_of(t) != batch_id]
+            self._save_jobs_locked()
+        return {"batch": batch_id, "count": len(tasks)}
+
+    def _manual_worker(self, task: dict, token: int = 0):
+        stop = task.get("_stop")
         try:
+            with self.jobs_lock:
+                if (self.shutting_down or task not in self.manual_tasks
+                        or task.get("status") != "queued"
+                        or task.get("_run_id") != token):
+                    return
+                task["status"] = "running"
+                task["error"] = ""
+                task["updated"] = time.time()
+                self._save_jobs_locked()
             result = self._run_manual_task(task)
             key = task.get("key") or ""
             with self.lock:
@@ -3564,6 +3699,8 @@ class Engine:
                 ent_bytes = int(ent.bytes_done) if ent is not None else 0
             with self.jobs_lock:
                 if task not in self.manual_tasks:
+                    return
+                if task.get("_run_id") != token:
                     return
                 if self.shutting_down:
                     task["status"] = "queued"
@@ -3591,20 +3728,24 @@ class Engine:
                 task["cached"] = ent_bytes
                 task["updated"] = time.time()
                 self._save_jobs_locked()
-                log.info("手动预缓存文件结束: id=%s status=%s rel=%s", task.get("id"), task.get("status"), task.get("rel"))
+                if task.get("status") == "done" and self._prune_done_batches_locked():
+                    # 整组全部完成：自动移出列表
+                    self._save_jobs_locked()
+                    log.info("手动预缓存任务已完成并移出: batch=%s rel=%s", task.get("batch"), task.get("rel"))
+                else:
+                    log.info("手动预缓存文件结束: id=%s status=%s rel=%s", task.get("id"), task.get("status"), task.get("rel"))
         except Exception as e:  # noqa
             log.warning("手动预缓存任务异常 %s: %s", task.get("id"), e)
             with self.jobs_lock:
-                if task in self.manual_tasks and not self.shutting_down:
+                if task in self.manual_tasks and not self.shutting_down and task.get("_run_id") == token:
                     task["status"] = "failed"
                     task["error"] = str(e)
                     task["updated"] = time.time()
                     self._save_jobs_locked()
         finally:
-            task["_running"] = False
-            task["_thread"] = None
-            if task.get("status") == "queued" and not self.shutting_down:
-                self._schedule_manual_tasks()
+            with self.jobs_lock:
+                task["_running"] = False
+                task["_thread"] = None
             self._schedule_manual_tasks()
 
     def _run_manual_task(self, task: dict) -> dict:
@@ -4397,8 +4538,10 @@ class Engine:
                     os.path.isfile(e.data_path))
                 for k, e in self.cache.items()
             }
-        # 手动预缓存任务快照（按文件显示，每个文件一行）
+        # 手动预缓存任务快照（按添加任务分组，组内按文件显示）
         with self.jobs_lock:
+            if self._prune_done_batches_locked():
+                self._save_jobs_locked()
             tasks_raw = [self._task_public(t) for t in self.manual_tasks]
         manual_tasks = []
         manual_active_rels = set()
@@ -4442,6 +4585,7 @@ class Engine:
             pct = max(0.0, min(100.0, pct))
             manual_tasks.append({
                 "id": t.get("id"),
+                "batch": self._batch_of(t),
                 "rel": t.get("rel", ""),
                 "name": t.get("name") or os.path.basename(str(t.get("rel") or "")),
                 "source": t.get("source", ""),
@@ -4459,6 +4603,84 @@ class Engine:
             })
         # 按创建顺序稳定排序（新批次在前），暂停/继续只改状态不改顺序
         manual_tasks.sort(key=lambda x: (0 if x["status"] in ("running", "queued", "paused") else 1, -x["created"]))
+        # 按「添加任务」分组：每组汇总总进度与总速度，组内保留每个 STRM 文件的进度与速度
+        group_map: dict[str, dict] = {}
+        for item in manual_tasks:
+            bid = item.get("batch") or ("legacy-" + str(item.get("id") or "").split("-", 1)[0])
+            item["batch"] = bid
+            grp = group_map.get(bid)
+            if grp is None:
+                grp = {
+                    "id": bid,
+                    "source": item.get("source", ""),
+                    "mode": item.get("mode", "full"),
+                    "value": int(item.get("value") or 0),
+                    "created": item.get("created", 0),
+                    "updated": item.get("updated", 0),
+                    "items": [],
+                }
+                group_map[bid] = grp
+            grp["items"].append(item)
+            if float(item.get("updated") or 0) > float(grp["updated"] or 0):
+                grp["updated"] = item.get("updated", 0)
+        manual_groups = []
+        for grp in group_map.values():
+            items = grp["items"]
+            items.sort(key=lambda x: (0 if x["status"] in ("running", "queued", "paused") else 1,
+                                      natkey(x.get("rel") or x.get("name") or "")))
+            sts = [x["status"] for x in items]
+            if all(st == "done" for st in sts):
+                continue  # 已完成的分组自动移出列表
+            if any(st == "running" for st in sts):
+                gst = "running"
+            elif any(st == "queued" for st in sts):
+                gst = "queued"
+            elif any(st == "paused" for st in sts):
+                gst = "paused"
+            elif any(st == "failed" for st in sts):
+                gst = "failed"
+            else:
+                gst = "cancelled"
+            cached_b = sum(int(x.get("cached_bytes") or 0) for x in items)
+            target_b = sum(int(x.get("goal_bytes") or x.get("total_bytes") or 0) for x in items)
+            total_b = sum(int(x.get("total_bytes") or 0) for x in items)
+            unknown = sum(1 for x in items
+                          if not (int(x.get("goal_bytes") or 0) or int(x.get("total_bytes") or 0)))
+            speed = sum(float(x.get("speed_bps") or 0) for x in items)
+            if gst == "done":
+                gpct = 100.0
+            elif target_b > 0:
+                gpct = cached_b * 100.0 / target_b
+            else:
+                gpct = 0.0
+            if gst in ("running", "queued", "paused") and gpct > 99.9:
+                gpct = 99.9
+            manual_groups.append({
+                "id": grp["id"],
+                "source": grp["source"],
+                "mode": grp["mode"],
+                "value": int(grp["value"] or 0),
+                "status": gst,
+                "count": len(items),
+                "done_count": sum(1 for st in sts if st == "done"),
+                "failed_count": sum(1 for st in sts if st == "failed"),
+                "cancelled_count": sum(1 for st in sts if st == "cancelled"),
+                "running_count": sum(1 for st in sts if st == "running"),
+                "queued_count": sum(1 for st in sts if st == "queued"),
+                "paused_count": sum(1 for st in sts if st == "paused"),
+                "unknown_count": unknown,
+                "cached_bytes": cached_b,
+                "goal_bytes": target_b,
+                "target_bytes": target_b,
+                "total_bytes": total_b,
+                "pct": round(max(0.0, min(100.0, gpct)), 1),
+                "speed_bps": round(speed, 1),
+                "created": grp["created"],
+                "updated": grp["updated"],
+                "items": items,
+            })
+        group_order = {"running": 0, "queued": 1, "paused": 2, "failed": 3, "cancelled": 4}
+        manual_groups.sort(key=lambda x: (group_order.get(x["status"], 5), -float(x["created"] or 0)))
         # 正在手动缓存 / 暂停待续的文件同样不重复出现在「已缓存文件」
         cached_files = [f for f in cached_files if f["rel"] not in manual_active_rels]
         # 文件夹视角汇总：各级目录的已缓存大小、视频总大小、文件数及保护状态
@@ -4513,6 +4735,7 @@ class Engine:
             "cached_folders": cached_folders,
             "protected_paths": sorted(self.protected_paths),
             "manual_tasks": manual_tasks,
+            "manual_groups": manual_groups,
             "strm_entries": strm_entries,
             "strm_last_refresh": strm_refreshed,
             "strm_exists": os.path.isdir(c["strm_root"]),
@@ -4957,6 +5180,14 @@ class AdminHandler(BaseHTTPRequestHandler):
                 res = hub.engine.resume_manual_job(str((body or {}).get("id") or ""))
             elif action == "manual_delete":
                 res = hub.engine.delete_manual_job(str((body or {}).get("id") or ""))
+            elif action == "manual_batch_pause":
+                res = hub.engine.pause_manual_batch(str((body or {}).get("batch") or ""))
+            elif action == "manual_batch_resume":
+                res = hub.engine.resume_manual_batch(str((body or {}).get("batch") or ""))
+            elif action == "manual_batch_cancel":
+                res = hub.engine.cancel_manual_batch(str((body or {}).get("batch") or ""))
+            elif action == "manual_batch_delete":
+                res = hub.engine.delete_manual_batch(str((body or {}).get("batch") or ""))
             elif action == "cache_protect":
                 res = hub.engine.set_protected(
                     (body or {}).get("path") or "",

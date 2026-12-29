@@ -61,18 +61,18 @@
       <table>
         <thead>
           <tr>
-            <th>文件</th>
-            <th style="width:140px">缓存目标</th>
-            <th style="width:200px">缓存进度（已缓存 / 百分比）</th>
-            <th style="width:110px">下载速度</th>
+            <th>任务（添加的目录 / STRM）</th>
+            <th style="width:150px">缓存方式</th>
+            <th style="width:230px">总进度（已缓存 / 百分比）</th>
+            <th style="width:110px">总速度</th>
             <th style="width:90px">状态</th>
-            <th style="width:140px">操作</th>
+            <th style="width:190px">操作</th>
           </tr>
         </thead>
-        <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存文件：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr></tbody>
+        <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr></tbody>
       </table>
     </div>
-    <p class="note">可按文件夹或单个 STRM 文件创建任务，选择全部、百分比或分钟。任务会并行执行并在重启后续传；播放或自动预取接管时会从此列表移除。</p>
+    <p class="note">按「添加任务」分组显示，点击某个任务可查看组内每个 STRM 的缓存进度与速度；支持整个任务暂停、继续和取消；全部缓存完成后自动移出列表；任务会并行执行并在重启后续传；播放或自动预取接管时对应当前文件会从此列表移除。</p>
   </section>
 
   <section class="card hidden" id="pane-files" data-pane-content="files">
@@ -142,6 +142,48 @@
   </div>
 </div>
 
+<div id="manual-batch-modal" class="overlay hidden">
+  <div class="login-card pick-card batch-card">
+    <div class="batch-head">
+      <div style="min-width:0">
+        <div class="login-title" id="batch-title">手动预缓存任务</div>
+        <div class="muted" id="batch-subtitle" style="font-size:12px; margin-top:3px"></div>
+      </div>
+      <button type="button" class="btn ghost small" id="batch-close">关闭</button>
+    </div>
+    <div class="batch-summary">
+      <div class="batch-summary-main">
+        <div class="batch-progress-line">
+          <strong id="batch-cached">-</strong>
+          <span class="pct-text" id="batch-percent">0%</span>
+          <span id="batch-status"></span>
+        </div>
+        <div class="mini-bar batch-bar"><i id="batch-bar-fill" style="width:0%"></i></div>
+        <div class="muted" id="batch-meta" style="font-size:12px; margin-top:6px"></div>
+      </div>
+      <div class="batch-speed">
+        <div class="muted" style="font-size:12px">总速度</div>
+        <div style="font-size:16px; font-weight:700" id="batch-speed">-</div>
+      </div>
+      <div class="batch-actions" id="batch-actions"></div>
+    </div>
+    <div class="batch-table-wrap">
+      <table class="batch-table">
+        <thead>
+          <tr>
+            <th>文件（STRM 缓存目录相对路径）</th>
+            <th style="width:150px">已缓存 / 目标</th>
+            <th style="width:180px">进度</th>
+            <th style="width:100px">速度</th>
+            <th style="width:82px">状态</th>
+          </tr>
+        </thead>
+        <tbody id="batch-items"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
 <div id="folder-modal" class="overlay hidden">
   <div class="login-card pick-card">
     <div class="login-title">文件夹视图 · 已缓存文件</div>
@@ -195,56 +237,132 @@ function renderTasks(d) {
   }
 }
 
-/* ---------------- 手动预缓存 ---------------- */
+/* ---------------- 手动预缓存（按添加任务分组） ---------------- */
+let MANUAL_OPEN_BATCH = null;
+let MANUAL_OPEN_LAST = null;
+
+function manualBadge(status) {
+  if (status === 'running') return '<span class="badge prefetching">缓存中</span>';
+  if (status === 'queued') return '<span class="badge warn">等待中</span>';
+  if (status === 'paused') return '<span class="badge warn">已暂停</span>';
+  if (status === 'done') return '<span class="badge complete">已完成</span>';
+  if (status === 'cancelled') return '<span class="badge idle">已取消</span>';
+  return '<span class="badge failed">失败</span>';
+}
+
+function manualTargetLabel(mode, value) {
+  if (mode === 'percent') return `前 ${value}%`;
+  if (mode === 'minutes') return `前 ${value} 分钟`;
+  return '整集全部';
+}
+
+function manualSourceInfo(source) {
+  const raw = String(source || '').replace(/^\/+/, '');
+  const isFile = /\.strm$/i.test(raw);
+  return {
+    kind: isFile ? 'STRM' : '目录',
+    label: raw ? '/' + raw : '/',
+  };
+}
+
+function manualBatchActions(g) {
+  const id = esc(g.id);
+  const btn = (act, text) => `<button class="btn tiny ghost" data-batch-action="${act}" data-batch-id="${id}">${text}</button>`;
+  if (g.status === 'running' || g.status === 'queued') {
+    return `${btn('pause', '暂停')} ${btn('cancel', '取消')}`;
+  }
+  if (g.status === 'paused') {
+    return `${btn('resume', '继续')} ${btn('cancel', '取消')} ${btn('delete', '移除')}`;
+  }
+  return btn('delete', '移除');
+}
+
+function renderManualBatchModal(d) {
+  const modal = $('#manual-batch-modal');
+  if (!modal) return;
+  if (!MANUAL_OPEN_BATCH) {
+    modal.classList.add('hidden');
+    return;
+  }
+  const groups = (d && d.cache && d.cache.manual_groups) || [];
+  const g = groups.find(x => x.id === MANUAL_OPEN_BATCH);
+  if (!g) {
+    const wasOpen = MANUAL_OPEN_LAST === 'active';
+    MANUAL_OPEN_BATCH = null;
+    MANUAL_OPEN_LAST = null;
+    modal.classList.add('hidden');
+    if (wasOpen) toast('任务已完成或移出列表', 'ok');
+    return;
+  }
+  MANUAL_OPEN_LAST = 'active';
+  modal.classList.remove('hidden');
+  const src = manualSourceInfo(g.source);
+  const target = g.target_bytes || g.goal_bytes || 0;
+  const targetLabel = manualTargetLabel(g.mode, g.value);
+  const p = Math.max(0, Math.min(100, g.pct || 0));
+  const subParts = [`${targetLabel}`, `${g.count} 个 STRM 文件`, `完成 ${g.done_count}/${g.count}`];
+  if (g.unknown_count > 0) subParts.push(`${g.unknown_count} 个待探测`);
+  $('#batch-title').textContent = `手动预缓存 · ${src.label}`;
+  $('#batch-subtitle').textContent = subParts.join(' · ');
+  $('#batch-cached').textContent = target > 0 ? `${fmtBytes(g.cached_bytes)} / ${fmtBytes(target)}` : fmtBytes(g.cached_bytes);
+  $('#batch-percent').textContent = p.toFixed(1) + '%';
+  $('#batch-status').innerHTML = manualBadge(g.status);
+  $('#batch-bar-fill').style.width = p + '%';
+  $('#batch-speed').textContent = g.speed_bps > 0 ? fmtSpeed(g.speed_bps) : '-';
+  $('#batch-meta').textContent = `总目标 ${target > 0 ? fmtBytes(target) : '-'}` + (g.total_bytes > 0 ? ` · 视频总大小 ${fmtBytes(g.total_bytes)}` : '') + ` · 已缓存 ${fmtBytes(g.cached_bytes)}`;
+  $('#batch-actions').innerHTML = manualBatchActions(g);
+  const items = g.items || [];
+  const rows = items.map(it => {
+    const rel = it.rel || it.name || '';
+    const ip = Math.max(0, Math.min(100, it.pct || 0));
+    const itTarget = it.goal_bytes || it.total_bytes || 0;
+    const msg = it.error ? `<div class="muted" style="font-size:11px" title="${esc(it.error)}">${esc(midTruncate(it.error, 44))}</div>` : '';
+    const sol = it.status === 'running' ? (it.speed_bps > 0 ? fmtSpeed(it.speed_bps) : '-') : '-';
+    return `<tr>
+      <td><div class="cell-name" style="max-width:420px" title="${esc(rel)}">${esc(midTruncate(rel, 70))}</div>${msg}</td>
+      <td><strong>${fmtBytes(it.cached_bytes)}</strong>${itTarget > 0 ? `<div class="muted" style="font-size:11px">/ ${fmtBytes(itTarget)}</div>` : ''}</td>
+      <td>
+        <div class="mini-bar"><i style="width:${ip}%"></i></div>
+        <div class="progress-meta"><span class="pct-text">${ip.toFixed(1)}%</span></div>
+      </td>
+      <td>${sol}</td>
+      <td>${manualBadge(it.status)}</td>
+    </tr>`;
+  }).join('');
+  $('#batch-items').innerHTML = rows || '<tr><td colspan="5" class="empty">该任务下没有文件</td></tr>';
+}
+
 function renderManual(d) {
   const mb = $('#manual-body');
-  const tasks = (d.cache && d.cache.manual_tasks) || [];
-  if (!tasks.length) {
-    mb.innerHTML = '<tr><td colspan="6" class="empty">暂无手动预缓存文件：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr>';
+  const groups = (d.cache && d.cache.manual_groups) || [];
+  if (!groups.length) {
+    mb.innerHTML = '<tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr>';
   } else {
-    mb.innerHTML = tasks.map(t => {
-      let badge;
-      if (t.status === 'running') badge = '<span class="badge prefetching">缓存中</span>';
-      else if (t.status === 'queued') badge = '<span class="badge warn">等待中</span>';
-      else if (t.status === 'paused') badge = '<span class="badge warn">已暂停</span>';
-      else if (t.status === 'done') badge = '<span class="badge complete">已完成</span>';
-      else if (t.status === 'cancelled') badge = '<span class="badge idle">已取消</span>';
-      else badge = '<span class="badge failed">失败</span>';
-      let targetLabel;
-      if (t.mode === 'percent') targetLabel = `前 ${t.value}%`;
-      else if (t.mode === 'minutes') targetLabel = `前 ${t.value} 分钟`;
-      else targetLabel = '整集全部';
-      const p = Math.max(0, Math.min(100, t.pct || 0));
-      const rel = t.rel || t.name || '';
-      const goal = t.goal_bytes || 0;
-      const totalB = t.total_bytes || 0;
-      const targetB = goal > 0 ? goal : totalB;
-      const speed = t.speed_bps || 0;
-      const msg = t.error ? `<div class="muted" style="font-size:11px" title="${esc(t.error)}">${esc(midTruncate(t.error, 34))}</div>` : '';
-      let act = '';
-      if (t.status === 'running' || t.status === 'queued') {
-        act = `<button class="btn tiny ghost" data-manual-pause="${esc(t.id)}">暂停</button> <button class="btn tiny ghost" data-manual-cancel="${esc(t.id)}">取消</button>`;
-      } else if (t.status === 'paused') {
-        act = `<button class="btn tiny ghost" data-manual-resume="${esc(t.id)}">继续</button> <button class="btn tiny ghost" data-manual-delete="${esc(t.id)}">移除</button>`;
-      } else {
-        act = `<button class="btn tiny ghost" data-manual-delete="${esc(t.id)}">移除</button>`;
-      }
-      const targetText = targetB > 0 ? fmtBytes(targetB) : '-';
-      const progressTip = `已缓存 ${fmtBytes(t.cached_bytes)}${totalB > 0 ? '（视频总大小 ' + fmtBytes(totalB) + '）' : ''}`;
-      return `<tr>
-        <td><div class="cell-name" style="max-width:600px" title="${esc(rel)}">${esc(midTruncate(rel, 76))}</div>${msg}</td>
-        <td title="缓存目标：${esc(targetLabel)}${targetB > 0 ? '（' + fmtBytes(targetB) + '）' : ''}"><strong class="goal-size">${targetText}</strong><div class="muted" style="font-size:11px">${esc(targetLabel)}</div></td>
-        <td title="${esc(progressTip)}">
-          <div><strong>${fmtBytes(t.cached_bytes)}</strong></div>
+    mb.innerHTML = groups.map(g => {
+      const src = manualSourceInfo(g.source);
+      const targetLabel = manualTargetLabel(g.mode, g.value);
+      const p = Math.max(0, Math.min(100, g.pct || 0));
+      const target = g.target_bytes || g.goal_bytes || 0;
+      const sub = [`${g.count} 个 STRM`];
+      if (g.count > 1) sub.push(`完成 ${g.done_count}/${g.count}`);
+      if (g.unknown_count > 0) sub.push(`${g.unknown_count} 个待探测`);
+      sub.push('点击查看每个 STRM 文件');
+      const goalText = target > 0 ? fmtBytes(target) : '-';
+      return `<tr class="manual-group-row" data-batch-open="${esc(g.id)}">
+        <td><div class="cell-name" style="max-width:560px" title="${esc(src.label)}"><span class="pick-kind" style="margin-right:6px">${src.kind}</span>${esc(midTruncate(src.label, 66))}</div><div class="muted" style="font-size:11px">${esc(sub.join(' · '))}</div></td>
+        <td title="缓存方式：${esc(targetLabel)}"><strong class="goal-size">${goalText}</strong><div class="muted" style="font-size:11px">${esc(targetLabel)}</div></td>
+        <td title="已缓存 ${esc(fmtBytes(g.cached_bytes))}${target > 0 ? ' / 目标 ' + esc(fmtBytes(target)) : ''}">
+          <div><strong>${fmtBytes(g.cached_bytes)}</strong>${target > 0 ? ` <span class="muted" style="font-size:11px">/ ${fmtBytes(target)}</span>` : ''}</div>
           <div class="mini-bar"><i style="width:${p}%"></i></div>
-          <div class="progress-meta"><span class="pct-text">${p.toFixed(1)}%</span></div>
+          <div class="progress-meta"><span class="pct-text">${p.toFixed(1)}%</span>${g.count > 1 ? ` <span class="muted">· 完成 ${g.done_count}/${g.count}</span>` : ''}</div>
         </td>
-        <td>${speed > 0 ? fmtSpeed(speed) : '-'}</td>
-        <td>${badge}</td>
-        <td>${act}</td>
+        <td>${g.speed_bps > 0 ? fmtSpeed(g.speed_bps) : '-'}</td>
+        <td>${manualBadge(g.status)}</td>
+        <td><div class="row-actions"><button class="btn tiny" data-batch-open="${esc(g.id)}">详情</button>${manualBatchActions(g)}</div></td>
       </tr>`;
     }).join('');
   }
+  renderManualBatchModal(d);
 }
 
 /* ---------------- 手动预缓存选择器 ---------------- */
@@ -481,6 +599,44 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (e.target.closest('#manual-start')) { startManualCache(); return; }
+  if (e.target.closest('#batch-close')) {
+    MANUAL_OPEN_BATCH = null;
+    MANUAL_OPEN_LAST = null;
+    $('#manual-batch-modal').classList.add('hidden');
+    return;
+  }
+  const batchActBtn = e.target.closest('[data-batch-action]');
+  if (batchActBtn) {
+    const act = batchActBtn.dataset.batchAction;
+    const bid = batchActBtn.dataset.batchId;
+    if (act === 'delete' && !confirm('确定移除该手动预缓存任务？已缓存的文件数据会保留。')) return;
+    const actionMap = {
+      pause: 'manual_batch_pause',
+      resume: 'manual_batch_resume',
+      cancel: 'manual_batch_cancel',
+      delete: 'manual_batch_delete',
+    };
+    try {
+      await api('/api/action', { method: 'POST', body: { action: actionMap[act], batch: bid } });
+      if (act === 'pause') toast('已暂停整个任务，已缓存数据保留', 'ok');
+      else if (act === 'resume') toast('已继续整个任务，从已缓存位置续传', 'ok');
+      else if (act === 'cancel') toast('已取消整个任务，已缓存数据保留', 'ok');
+      if (act === 'delete' && MANUAL_OPEN_BATCH === bid) {
+        MANUAL_OPEN_BATCH = null;
+        MANUAL_OPEN_LAST = null;
+        $('#manual-batch-modal').classList.add('hidden');
+      }
+      await loadOverview();
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
+  const batchOpen = e.target.closest('[data-batch-open]');
+  if (batchOpen) {
+    MANUAL_OPEN_BATCH = batchOpen.dataset.batchOpen;
+    MANUAL_OPEN_LAST = 'active';
+    if (LAST_OVERVIEW) renderManualBatchModal(LAST_OVERVIEW);
+    return;
+  }
   const mdir = e.target.closest('#manual-list [data-mdir]');
   if (mdir) { MANUAL_FILE = ''; openManualModal(mdir.dataset.mdir); return; }
   const mfile = e.target.closest('#manual-list [data-mfile]');

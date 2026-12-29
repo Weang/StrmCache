@@ -306,3 +306,26 @@ td{padding:11px 12px}
   .tab{font-size:14px}
   .note{font-size:13px}
 }
+
+/* 手动预缓存分组详情弹窗 */
+#manual-batch-modal .pick-card{
+  width:min(1080px, 96vw); max-width:1080px; height:min(720px, 88vh); max-height:none;
+  padding:22px 24px; gap:12px; overflow:hidden;
+}
+.batch-head{display:flex; align-items:flex-start; justify-content:space-between; gap:12px}
+.batch-summary{
+  display:flex; gap:16px; align-items:center; flex-wrap:wrap; padding:12px 14px;
+  border:1px solid var(--border); border-radius:11px; background:var(--input);
+}
+.batch-summary-main{flex:1; min-width:220px}
+.batch-progress-line{display:flex; align-items:baseline; gap:8px; flex-wrap:wrap}
+.batch-bar{height:7px; margin-top:6px; min-width:120px}
+.batch-speed{min-width:96px}
+.batch-actions{display:flex; gap:6px; flex-wrap:wrap; align-items:center}
+.batch-table-wrap{
+  flex:1; min-height:0; overflow:auto; border:1px solid var(--border);
+  border-radius:11px; padding:4px 10px; background:var(--input);
+}
+.batch-table{min-width:720px}
+.manual-group-row{cursor:pointer}
+.manual-group-row:hover td{background:var(--accent-soft)}
