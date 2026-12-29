@@ -164,8 +164,10 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:104px} td.w-sw{wid
 .toast.err{background:#b91c1c}
 .overlay{
   position:fixed; inset:0; background:rgba(10,15,30,.55); backdrop-filter:blur(4px);
-  display:grid; place-items:center; padding:16px; z-index:80;
+  display:grid; grid-template-columns:minmax(0,1fr); place-items:center; padding:16px; z-index:80;
 }
+.folder-head{display:flex; align-items:flex-start; justify-content:space-between; gap:12px}
+.folder-head .btn{flex:none}
 .overlay.hidden{display:none}
 .login-card{
   width:100%; max-width:360px; background:var(--card); border:1px solid var(--border); border-radius:16px;
@@ -200,7 +202,7 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:104px} td.w-sw{wid
   main{padding:12px 10px 36px}
   .card{padding:14px}
 }
-.pick-card{max-width:820px; padding:26px 28px; gap:14px; max-height:calc(100vh - 36px); overflow:auto}
+.pick-card{max-width:820px; min-width:0; padding:26px 28px; gap:14px; max-height:calc(100vh - 36px); overflow:auto}
 #folder-modal .pick-card,
 #manual-modal .pick-card{height:min(640px, 86vh); max-height:none; overflow:hidden}
 #folder-modal #folder-list,
@@ -218,8 +220,9 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:104px} td.w-sw{wid
 }
 .pick-card .login-title{font-size:20px}
 .pick-card > p{font-size:14px; line-height:1.65}
-.pick-pathbar{display:flex; align-items:center; gap:10px; min-width:0}
-.pick-path{font-size:14px; color:var(--muted); word-break:break-all; min-width:0}
+.pick-pathbar{display:flex; align-items:center; gap:10px; min-width:0; flex-wrap:wrap}
+.pick-pathbar .btn{flex:none}
+.pick-path{flex:1; font-size:14px; color:var(--muted); word-break:break-all; min-width:0}
 .pick-selected{font-size:14px; color:var(--accent); background:var(--accent-soft); border-radius:9px; padding:10px 14px; word-break:break-all}
 .pick-list{max-height:min(420px, 48vh); overflow:auto; border:1px solid var(--border); border-radius:11px; padding:10px; background:var(--input); min-height:140px}
 .pick-list .dir-item{display:flex; gap:12px; align-items:center; font-size:15px; padding:12px 14px; border-radius:9px; cursor:pointer; border:1px solid transparent; line-height:1.4}

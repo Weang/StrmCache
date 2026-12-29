@@ -186,12 +186,14 @@
 
 <div id="folder-modal" class="overlay hidden">
   <div class="login-card pick-card">
-    <div class="login-title">文件夹视图 · 已缓存文件</div>
+    <div class="folder-head">
+      <div class="login-title">文件夹视图 · 已缓存文件</div>
+      <button type="button" class="btn ghost small" id="folder-close">关闭</button>
+    </div>
     <p>按文件夹查看已缓存大小；缓存锁 <span class="info-tip" data-tip="给文件夹或文件加缓存锁后，缓存空间不足时不会被 LRU 自动淘汰；文件夹加锁对其下所有文件生效。手动「清空缓存」仍会删除全部。">ⓘ</span> 可保护文件夹或文件不被自动淘汰。</p>
     <div class="pick-pathbar">
       <button type="button" class="btn ghost" id="folder-up">上级目录</button>
       <span id="folder-path" class="pick-path">/</span>
-      <button type="button" class="btn ghost" id="folder-close">关闭</button>
     </div>
     <div id="folder-list" class="pick-list"></div>
     <div id="folder-msg" class="login-err"></div>
