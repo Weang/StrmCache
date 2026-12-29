@@ -140,6 +140,7 @@ def default_config() -> dict:
             "dir": DEFAULT_CACHE_DIR,
             "strm_root": DEFAULT_STRM_ROOT,
             "strm_auto_refresh": True,
+            "strm_refresh_minutes": 5,
             "trigger_percent": 80,
             "prefetch_minutes": 3,
             "parallel_caches": 2,
@@ -400,13 +401,19 @@ def normalize_config(raw, old: dict | None = None) -> dict:
         raise ConfigError("STRM 索引目录必须是绝对路径")
     strm_root = os.path.normpath(strm_root)
 
+    raw_refresh = pick("strm_refresh_minutes", None)
+    if raw_refresh is None:
+        # 兼容旧配置：仅记录 strm_auto_refresh 开关时，开启默认 5 分钟，关闭视为间隔 0
+        raw_refresh = 5 if _bool_field(pick("strm_auto_refresh", old_c.get("strm_auto_refresh", True)), True) else 0
+    strm_refresh_minutes = _int_field(raw_refresh, "STRM 索引刷新间隔", 0, 1440)
     cache = {
         "enabled": True,  # 播放缓存默认且始终开启，不提供关闭开关
         "prefetch_next": _bool_field(pick("prefetch_next", old_c["prefetch_next"]), True),
         "play_prefix": normalize_play_prefix(pick("play_prefix", old_c["play_prefix"])),
         "dir": cache_dir,
         "strm_root": strm_root,
-        "strm_auto_refresh": _bool_field(pick("strm_auto_refresh", old_c.get("strm_auto_refresh", True)), True),
+        "strm_auto_refresh": strm_refresh_minutes > 0,
+        "strm_refresh_minutes": strm_refresh_minutes,
         "trigger_percent": _int_field(pick("trigger_percent", old_c["trigger_percent"]), "触发进度", 10, 100),
         "prefetch_minutes": _int_field(
             pick("prefetch_minutes", old_c.get("prefetch_minutes", 3)), "预取停止时长", 0, 720
@@ -1519,10 +1526,13 @@ class StrmIndex:
                 self.last_refresh = time.time()
             log.info("STRM 索引已刷新: %d 条，用时 %.2fs，目录 %s", len(url_to_strm), time.time() - t0, self.root)
 
-    def maybe_refresh(self, auto: bool = True):
+    def maybe_refresh(self, auto: bool = True, interval_sec: float | None = None):
         if not auto:
             return
-        if time.time() - self.last_refresh > INDEX_REFRESH_SEC:
+        limit = INDEX_REFRESH_SEC if interval_sec is None else float(interval_sec)
+        if limit <= 0:
+            return
+        if time.time() - self.last_refresh > limit:
             self.refresh()
 
     def lookup(self, raw_path: str):
@@ -2008,10 +2018,9 @@ class Engine:
         if not vol_path:
             return None
         idx = self.index
-        auto = bool(self.hub.cfg["cache"].get("strm_auto_refresh", True))
-        idx.maybe_refresh(auto)
+        self._maybe_refresh_index()
         fp = idx.fp_for_any_path(vol_path)
-        if not fp and auto and time.time() - idx.last_refresh > 5:
+        if not fp and self._strm_refresh_sec() > 0 and time.time() - idx.last_refresh > 5:
             idx.refresh()
             fp = idx.fp_for_any_path(vol_path)
         if not fp:
@@ -2621,7 +2630,7 @@ class Engine:
             log.info("TRIGGER 进度=%.1f%% 预取下一集已关闭 path=%s", ratio * 100, os.path.basename(unquote(path))[-60:])
             return
         idx = self.index
-        idx.maybe_refresh(bool(c.get("strm_auto_refresh", True)))
+        self._maybe_refresh_index()
         next_path, next_strm = idx.next_episode_url(path)
         if next_path:
             log.info("TRIGGER 进度=%.1f%% 客户端=%s 当前=%s 下一集=%s", ratio * 100, client,
@@ -4981,6 +4990,19 @@ class Engine:
         idx.refresh()
         with idx.lock:
             return {"entries": len(idx.url_to_strm), "root": idx.root}
+
+    def _strm_refresh_sec(self) -> float:
+        """用户设定的 STRM 索引定时刷新间隔（秒）；0 表示仅在启动与手动重建时刷新。"""
+        c = (self.hub.cfg or {}).get("cache") or {}
+        try:
+            minutes = int(c.get("strm_refresh_minutes", 5))
+        except (TypeError, ValueError):
+            minutes = 5
+        return max(0, minutes) * 60.0
+
+    def _maybe_refresh_index(self):
+        sec = self._strm_refresh_sec()
+        self.index.maybe_refresh(sec > 0, sec)
 
     def _cleanup_loop(self):
         while True:

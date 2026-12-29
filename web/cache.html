@@ -67,11 +67,9 @@
         <div class="hint">修改目录后保存，或点击「重建 STRM 索引」立即重新扫描</div>
       </div>
       <div class="field span3">
-        <label>STRM 索引定时刷新</label>
-        <div class="setting-line">
-          <label class="switch"><input type="checkbox" id="c-strm-auto"><span></span></label>
-          <div><div class="txt">每 5 分钟自动重建</div><div class="desc">关闭后仅在启动时和手动重建时刷新</div></div>
-        </div>
+        <label>STRM 索引定时刷新间隔（分钟）</label>
+        <input class="input" id="c-strm-refresh" type="number" min="0" max="1440" step="1" style="max-width:220px">
+        <div class="hint">默认 5 分钟（1~1440）；设为 0 表示关闭定时刷新，仅在启动时和手动点击「重建 STRM 索引」时刷新</div>
       </div>
     </div>
   </section>
@@ -144,7 +142,8 @@ function setVal(sel, v) { const el = $(sel); if (el) el.value = v == null ? '' :
 function renderConfigForm(cfg) {
   const c = cfg.cache;
   $('#c-prefetch').checked = !!c.prefetch_next;
-  $('#c-strm-auto').checked = c.strm_auto_refresh == null ? true : !!c.strm_auto_refresh;
+  const rmin = c.strm_refresh_minutes != null ? c.strm_refresh_minutes : (c.strm_auto_refresh === false ? 0 : 5);
+  setVal('#c-strm-refresh', rmin);
   setVal('#c-trigger', c.trigger_percent);
   setVal('#c-pf-min', c.prefetch_minutes == null ? 3 : c.prefetch_minutes);
   setVal('#c-parallel', c.parallel_caches == null ? 2 : c.parallel_caches);
@@ -168,7 +167,7 @@ function collectCache() {
     cache: {
       enabled: true,
       prefetch_next: $('#c-prefetch').checked,
-      strm_auto_refresh: $('#c-strm-auto').checked,
+      strm_refresh_minutes: numVal('#c-strm-refresh', 'STRM 索引刷新间隔'),
       trigger_percent: numVal('#c-trigger', '触发进度'),
       prefetch_minutes: numVal('#c-pf-min', '预取时长阈值'),
       parallel_caches: numVal('#c-parallel', '并行缓存数量'),
