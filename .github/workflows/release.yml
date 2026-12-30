@@ -38,8 +38,26 @@ jobs:
           name: windows-installer
           path: dist/installer/*.exe
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-desktop.txt pyinstaller
+      - name: Build dmg
+        run: ./scripts/build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: dist/*.dmg
+
   release:
-    needs: [windows]
+    needs: [windows, macos]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -47,6 +65,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-installer
+          path: artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-installer
           path: artifacts
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

@@ -35,7 +35,7 @@
     <div class="form-grid">
       <div class="field span2">
         <label>缓存目录（可写）</label>
-        <input class="input" id="c-dir" type="text" spellcheck="false" placeholder="/vol00/CACHE_DISK/StrmCache">
+        <input class="input" id="c-dir" type="text" spellcheck="false" placeholder="/data/cache/StrmCache">
         <div class="hint" id="dir-hint">更改目录不会移动旧文件；缓存按 STRM 目录结构保存为实际视频路径与文件名。</div>
       </div>
       <div class="field">
@@ -208,7 +208,7 @@ function renderConfigForm(cfg) {
     ? (c.strm_auto_cache_minutes != null ? c.strm_auto_cache_minutes : 10)
     : (c.strm_auto_cache_percent != null ? c.strm_auto_cache_percent : 50));
   updateStrmAddMode(false);
-  const roots = (META.allowed_cache_roots || []).join('、') || '/vol00/CACHE_DISK';
+  const roots = (META.allowed_cache_roots || []).join('、') || '/data/cache';
   $('#dir-hint').textContent = `必须位于允许目录下：${roots}（可写）；更改目录不会移动旧文件，缓存按 STRM 相对路径保存`;
   setDirty(false);
 }

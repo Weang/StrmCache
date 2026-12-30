@@ -1,0 +1,8 @@
+# 飞牛 NAS 多盘覆盖文件：额外挂载 /vol2 并将其加入允许的缓存根目录
+# 用法：docker compose -f docker-compose.yml -f docker-compose.fnos.yml up -d
+services:
+  strmcache:
+    environment:
+      ALLOWED_CACHE_ROOTS: "${CACHE_ROOT:-/data/cache}:/vol2"
+    volumes:
+      - /vol2:/vol2

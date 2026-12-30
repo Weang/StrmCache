@@ -10,6 +10,8 @@
 
 **网盘挂载缓存网关** —— 转发 LitePan / OpenList 的 STRM 播放地址，代理 Emby / Jellyfin / 飞牛影视媒体库，边播边缓存、下一集自动预取。
 
+> **安全提示**：管理界面（默认 `5210`）为明文 HTTP 且**无登录认证**，「测试目标」会向所填地址发起请求，路由/反代监听 `0.0.0.0`。仅供局域网 / Tailscale 等可信网络内使用，**请勿将 5210 / 5302 / 5303 直接暴露到公网或配置端口转发**。
+
 [快速开始](#快速开始) · [使用教程](#使用教程) · [缓存机制](#缓存机制) · [配置参考](#配置参考)
 
 ---
@@ -64,13 +66,12 @@ services:
       WEB_DIR: /app/web
       ADMIN_PORT: "5210"
       STRM_ROOT: /strm
-      ALLOWED_CACHE_ROOTS: "${CACHE_ROOT:-/vol00/CACHE_DISK}:/vol2"
+      ALLOWED_CACHE_ROOTS: "${CACHE_ROOT:-/data/cache}:${EXTRA_CACHE_ROOTS:-}"
     volumes:
       - ./config:/app/config
       - ./data:/app/data
-      - ${STRM_DIR:-/vol1/1000/Strm}:/strm:ro
-      - ${CACHE_ROOT:-/vol00/CACHE_DISK}:${CACHE_ROOT:-/vol00/CACHE_DISK}
-      - /vol2:/vol2
+      - ${STRM_DIR:-./strm}:/strm:ro
+      - ${CACHE_ROOT:-/data/cache}:${CACHE_ROOT:-/data/cache}
     logging:
       driver: json-file
       options:
@@ -81,11 +82,17 @@ services:
 创建 `.env`（可复制 `.env.example`）：
 
 ```bash
-STRM_DIR=/vol1/1000/Strm                 # 宿主机 STRM 目录，只读挂载到 /strm
-CACHE_ROOT=/vol00/CACHE_DISK             # 缓存根目录，容器内同路径挂载
+STRM_DIR=./strm                          # 宿主机 STRM 目录，只读挂载到 /strm
+CACHE_ROOT=/data/cache                   # 缓存根目录，必须为绝对路径，容器内同路径挂载
 ```
 
 `docker compose up -d` 后打开 `http://<宿主机IP>:5210`；升级用 `docker compose pull && docker compose up -d`。新增监听端口的路由/反代需在 `ports` 补充映射并重建容器；缓存只能建在 `CACHE_ROOT` 子目录下。
+
+**飞牛 NAS 多盘**：如需把 `/vol2` 也作为缓存盘，叠加 `docker-compose.fnos.yml` 启动（会额外挂载 `/vol2` 并加入允许的缓存根目录）：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.fnos.yml up -d
+```
 
 本地改代码后构建镜像时，叠加开发覆盖文件 `docker-compose.dev.yml`（覆盖为 `build: .`、`image: strmcache:dev`、`container_name: StrmCache-dev`）：
 
@@ -115,7 +122,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 1. **部署**：按上方启动 StrmCache，`STRM_DIR` 指向 LitePan 生成 STRM 的宿主机目录，`CACHE_ROOT` 指向缓存盘。
 2. **改 STRM 地址**：飞牛 LitePan 后台把播放地址前缀设为 `http://192.168.1.1:5302`，重新生成 STRM。内容形如 `http://192.168.1.1:5302/api/strm/play/1/.../xxx.mkv`，仍写 `:5211` 的不会经过缓存。
 3. **路由转发**：新增 `LitePan`，监听 `5302`，目标 `http://192.168.1.1:5211`，启用并「测试」通过。
-4. **缓存与预取**：STRM 目录 `/strm`（保存后点「重建 STRM 索引」确认条数 > 0），缓存目录 `/vol00/CACHE_DISK/StrmCache`，刷新间隔 `5` 分钟，触发进度 `80%`，预取时长 `10` 分钟，并行数量 `2`，缓存上限按磁盘容量设置，保存即热生效。
+4. **缓存与预取**：STRM 目录 `/strm`（保存后点「重建 STRM 索引」确认条数 > 0），缓存目录 `<CACHE_ROOT>/StrmCache`（例如 `/data/cache/StrmCache`），刷新间隔 `5` 分钟，触发进度 `80%`，预取时长 `10` 分钟，并行数量 `2`，缓存上限按磁盘容量设置，保存即热生效。
 5. **媒体库反代**：新增 `飞牛影视`，监听 `5303`，媒体库地址 `http://192.168.1.1:8005`，启用并「测试」通过。容器内不要填 `127.0.0.1`。
 
    > **提示**：如果只用飞牛播放器（飞牛 App）观看，可以跳过这一步的媒体库反代设置；只有网易爆米花、Infuse 等第三方播放器需要连接媒体库海报墙时才需要配置。
@@ -148,7 +155,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
     "enabled": true,
     "prefetch_next": true,
     "play_prefix": "/api/strm/play/",
-    "dir": "/vol00/CACHE_DISK/StrmCache",
+    "dir": "/data/cache/StrmCache",
     "strm_root": "/strm",
     "strm_refresh_minutes": 5,
     "trigger_percent": 80,
@@ -166,7 +173,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
 
 - `strm_refresh_minutes` 为 `0` 时关闭定时刷新，仅在启动与手动重建时刷新；配置保存即热生效。
-- 管理界面采用明文 HTTP 且无登录认证，仅限局域网 / Tailscale 等可信网络使用。
+- 管理界面采用明文 HTTP 且无登录认证，仅限局域网 / Tailscale 等可信网络使用，请勿暴露到公网。
 
 ---
 
