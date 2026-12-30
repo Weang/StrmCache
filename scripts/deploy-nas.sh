@@ -22,7 +22,7 @@ rsync -az --delete \
   -e "ssh ${SSH_OPTS[*]}" "$ROOT/" "$REMOTE:$NAS_DIR/"
 
 echo "==> 重建并重启容器 $CONTAINER_NAME"
-ssh "${SSH_OPTS[@]}" "$REMOTE" "cd '$NAS_DIR' && docker compose up -d --build"
+ssh "${SSH_OPTS[@]}" "$REMOTE" "cd '$NAS_DIR' && docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build"
 
 echo "==> 等待服务就绪"
 for _ in $(seq 1 60); do

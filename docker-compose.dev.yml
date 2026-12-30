@@ -1,0 +1,7 @@
+# 开发覆盖文件：与 docker-compose.yml 叠加使用，本地构建镜像并覆盖容器名
+# 用法：docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+services:
+  strmcache:
+    build: .
+    image: strmcache:dev
+    container_name: StrmCache-dev

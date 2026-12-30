@@ -49,10 +49,10 @@ flowchart LR
 ```yaml
 services:
   strmcache:
-    build: .
-    image: ${IMAGE_NAME:-ghcr.io/weang/strmcache:latest}
-    container_name: ${CONTAINER_NAME:-strmcache}
+    image: ghcr.io/weang/strmcache:latest   # 固定版本可改为 ghcr.io/weang/strmcache:1.0.0
+    container_name: strmcache
     restart: unless-stopped
+    init: true
     ports:
       - "5210:5210"   # 管理界面
       - "5302:5302"   # STRM 路由转发
@@ -71,16 +71,27 @@ services:
       - ${STRM_DIR:-/vol1/1000/Strm}:/strm:ro
       - ${CACHE_ROOT:-/vol00/CACHE_DISK}:${CACHE_ROOT:-/vol00/CACHE_DISK}
       - /vol2:/vol2
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 ```
 
 创建 `.env`（可复制 `.env.example`）：
 
 ```bash
 STRM_DIR=/vol1/1000/Strm                 # 宿主机 STRM 目录，只读挂载到 /strm
-CACHE_ROOT=/vol00/CACHE_DISK          # 缓存根目录，容器内同路径挂载
+CACHE_ROOT=/vol00/CACHE_DISK             # 缓存根目录，容器内同路径挂载
 ```
 
-`docker compose up -d --build` 后打开 `http://<宿主机IP>:5210`；也可直接拉取发布镜像：`docker compose pull && docker compose up -d`（`ghcr.io/weang/strmcache`）。新增监听端口的路由/反代需在 `ports` 补充映射并重建容器；缓存只能建在 `CACHE_ROOT` 子目录下。
+`docker compose up -d` 后打开 `http://<宿主机IP>:5210`；升级用 `docker compose pull && docker compose up -d`。新增监听端口的路由/反代需在 `ports` 补充映射并重建容器；缓存只能建在 `CACHE_ROOT` 子目录下。
+
+本地改代码后构建镜像时，叠加开发覆盖文件 `docker-compose.dev.yml`（覆盖为 `build: .`、`image: strmcache:dev`、`container_name: StrmCache-dev`）：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+```
 
 本机运行：`python3 app.py`（仅标准库，默认 `http://127.0.0.1:5210`）。
 
