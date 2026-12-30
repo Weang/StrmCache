@@ -3534,6 +3534,8 @@ class Engine:
         task.setdefault("mode", "full")
         task.setdefault("value", 0)
         task.setdefault("source", "")
+        task.setdefault("source_kind", "")
+        task.setdefault("source_label", "")
         task.setdefault("batch", "")
         task.setdefault("url_path", "")
         task.setdefault("target", "")
@@ -3966,24 +3968,26 @@ class Engine:
                     return r["target"]
         return preferred[0]["target"]
 
-    def start_manual_cache(self, source: str, mode: str, value=0) -> dict:
+    def start_manual_cache(self, source: str, mode: str, value=0, sources=None) -> dict:
         c = self.hub.cfg["cache"]
         if not c["enabled"]:
             raise ConfigError("缓存已关闭，请先在「缓存与预取」中开启播放缓存")
         root = os.path.normpath(c["strm_root"])
         root_real = os.path.realpath(root)
-        raw = str(source or "").strip()
-        if not raw:
+        raw_list: list[str] = []
+        if isinstance(sources, (list, tuple)):
+            raw_list = [str(x or "").strip() for x in sources]
+        if not raw_list:
+            raw_list = [str(source or "").strip()]
+        dedup_raw: list[str] = []
+        seen_raw: set[str] = set()
+        for x in raw_list:
+            if x and x not in seen_raw:
+                seen_raw.add(x)
+                dedup_raw.append(x)
+        raw_list = dedup_raw
+        if not raw_list:
             raise ConfigError("请选择要缓存的文件夹或 STRM 文件")
-        if os.path.isabs(raw):
-            abs_path = os.path.normpath(raw)
-        else:
-            abs_path = os.path.normpath(os.path.join(root, raw.lstrip("/")))
-        real = os.path.realpath(abs_path)
-        if real != root_real and not real.startswith(root_real + os.sep):
-            raise ConfigError("路径必须在 STRM 索引目录内")
-        if not os.path.exists(real):
-            raise ConfigError("路径不存在")
         mode = str(mode or "").strip().lower()
         if mode not in ("full", "percent", "minutes"):
             raise ConfigError("缓存方式无效，仅支持全部 / 百分比 / 分钟")
@@ -3998,24 +4002,54 @@ class Engine:
                 raise ConfigError("缓存百分比需在 1~100 之间")
             if mode == "minutes" and not (1 <= value <= 1440):
                 raise ConfigError("缓存时长（分钟）需在 1~1440 之间")
-        if os.path.isdir(real):
-            source_kind = "dir"
-            files: list[str] = []
-            for dp, dns, fns in os.walk(real):
-                dns.sort(key=natkey)
-                for fn in fns:
-                    if fn.lower().endswith(".strm"):
-                        files.append(os.path.join(dp, fn))
-            files.sort(key=lambda fp: natkey(os.path.relpath(fp, root).replace("\\", "/")))
-        elif os.path.isfile(real):
-            if not real.lower().endswith(".strm"):
-                raise ConfigError("请选择 .strm 文件或文件夹")
-            source_kind = "file"
-            files = [real]
-        else:
-            raise ConfigError("不支持的路径类型")
+        files: list[str] = []
+        seen_files: set[str] = set()
+        picked_rels: list[str] = []
+        picked_kinds: list[str] = []
+        for raw in raw_list:
+            if os.path.isabs(raw):
+                abs_path = os.path.normpath(raw)
+            else:
+                abs_path = os.path.normpath(os.path.join(root, raw.lstrip("/")))
+            real = os.path.realpath(abs_path)
+            if real != root_real and not real.startswith(root_real + os.sep):
+                raise ConfigError("路径必须在 STRM 索引目录内")
+            if not os.path.exists(real):
+                raise ConfigError("路径不存在")
+            rel_real = os.path.relpath(real, root_real).replace("\\", "/")
+            rel_rel = "" if rel_real == "." else rel_real
+            if os.path.isdir(real):
+                picked_kinds.append("dir")
+                picked_rels.append(rel_rel)
+                for dp, dns, fns in os.walk(real):
+                    dns.sort(key=natkey)
+                    for fn in fns:
+                        if fn.lower().endswith(".strm"):
+                            fp = os.path.join(dp, fn)
+                            if fp not in seen_files:
+                                seen_files.add(fp)
+                                files.append(fp)
+            elif os.path.isfile(real):
+                if not real.lower().endswith(".strm"):
+                    raise ConfigError("请选择 .strm 文件或文件夹")
+                picked_kinds.append("file")
+                picked_rels.append(rel_rel)
+                if real not in seen_files:
+                    seen_files.add(real)
+                    files.append(real)
+            else:
+                raise ConfigError("不支持的路径类型")
         if not files:
             raise ConfigError("所选位置没有 .strm 文件")
+        files.sort(key=lambda fp: natkey(os.path.relpath(fp, root).replace("\\", "/")))
+        if len(raw_list) == 1:
+            source_kind = picked_kinds[0]
+            source_rel = picked_rels[0]
+            source_label = ""
+        else:
+            source_kind = "multi"
+            source_rel = picked_rels[0]
+            source_label = f"{picked_rels[0]} 等 {len(raw_list)} 项" if picked_rels[0] else f"已选 {len(raw_list)} 项"
         idx = self.index
         items: list[dict] = []
         for fp in files:
@@ -4046,8 +4080,6 @@ class Engine:
         if all(it.get("status") == "failed" for it in items):
             raise ConfigError(items[0].get("error") or "没有可缓存的 STRM 文件")
         now = time.time()
-        rel_real = os.path.relpath(real, root_real).replace("\\", "/")
-        source_rel = "" if rel_real == "." else rel_real
         created: list[dict] = []
         with self.jobs_lock:
             batch_id = self._new_task_id(now)
@@ -4070,6 +4102,8 @@ class Engine:
                     "mode": mode,
                     "value": value,
                     "source": source_rel,
+                    "source_kind": source_kind,
+                    "source_label": source_label,
                     "status": it.get("status", "queued"),
                     "total": 0,
                     "goal": 0,
@@ -4096,7 +4130,7 @@ class Engine:
                 self.manual_tasks = [t for t in self.manual_tasks if id(t) not in drop]
             self._save_jobs_locked()
         log.info("手动预缓存已创建: source=%s mode=%s value=%s files=%d",
-                 source_rel or "/", mode, value, len(created))
+                 source_label or source_rel or "/", mode, value, len(created))
         self._schedule_manual_tasks()
         with self.jobs_lock:
             return {"count": len(created), "batch": batch_id, "tasks": [self._task_public(t) for t in created]}
@@ -5315,6 +5349,8 @@ class Engine:
                 "rel": t.get("rel", ""),
                 "name": t.get("name") or os.path.basename(str(t.get("rel") or "")),
                 "source": t.get("source", ""),
+                "source_kind": t.get("source_kind", ""),
+                "source_label": t.get("source_label", ""),
                 "mode": t.get("mode", "full"),
                 "value": int(t.get("value") or 0),
                 "status": st,
@@ -5340,6 +5376,8 @@ class Engine:
                 grp = {
                     "id": bid,
                     "source": item.get("source", ""),
+                    "source_kind": item.get("source_kind", ""),
+                    "source_label": item.get("source_label", ""),
                     "mode": item.get("mode", "full"),
                     "value": int(item.get("value") or 0),
                     "created": item.get("created", 0),
@@ -5391,6 +5429,8 @@ class Engine:
             manual_groups.append({
                 "id": grp["id"],
                 "source": grp["source"],
+                "source_kind": grp.get("source_kind", ""),
+                "source_label": grp.get("source_label", ""),
                 "mode": grp["mode"],
                 "value": int(grp["value"] or 0),
                 "status": gst,
@@ -5905,6 +5945,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     str((body or {}).get("source") or ""),
                     str((body or {}).get("mode") or ""),
                     (body or {}).get("value", 0),
+                    (body or {}).get("sources"),
                 )
             elif action == "manual_cancel":
                 res = hub.engine.cancel_manual_job(str((body or {}).get("id") or ""))

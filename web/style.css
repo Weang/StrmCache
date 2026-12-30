@@ -231,6 +231,13 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:104px} td.w-sw{wid
 .pick-list .dir-item:hover{background:var(--accent-soft); border-color:var(--border)}
 .pick-list .dir-item.selected{background:var(--accent-soft); border-color:var(--accent)}
 .pick-kind{flex:none; font-size:12px; font-weight:700; color:var(--muted); background:var(--track); border-radius:6px; padding:3px 8px}
+.pick-check{
+  flex:none; width:18px; height:18px; border-radius:5px; border:1.5px solid var(--border);
+  display:inline-flex; align-items:center; justify-content:center; font-size:12px; font-weight:700;
+  color:transparent; background:var(--card);
+}
+.dir-item.selected .pick-check{background:var(--accent); border-color:var(--accent); color:#fff}
+.pick-pick{flex:none}
 .pick-name{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .pick-count{flex:none; font-size:13px}
 .folder-row{display:flex; align-items:center; gap:10px; padding:9px 10px; border-radius:9px; border:1px solid transparent; min-width:0}

@@ -69,10 +69,10 @@
             <th style="width:190px">操作</th>
           </tr>
         </thead>
-        <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr></tbody>
+        <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择文件夹或多选 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr></tbody>
       </table>
     </div>
-    <p class="note">按「添加任务」分组显示，点击某个任务可查看组内每个 STRM 的缓存进度与速度；支持整个任务暂停、继续和取消；全部缓存完成后自动移出列表；任务会并行执行并在重启后续传；播放到未缓存完的文件时手动任务会显示「播放中暂停」并保留，文件交给播放拉取，播放结束后自动检查并继续未完成的缓存；失败的任务可点击「重试失败项」或详情中的「重试」重新缓存；弹出框支持按 Esc 关闭。</p>
+    <p class="note">按「添加任务」分组显示，点击某个任务可查看组内每个 STRM 的缓存进度与速度；支持整个任务暂停、继续和取消；全部缓存完成后自动移出列表；任务会并行执行并在重启后续传；播放到未缓存完的文件时手动任务会显示「播放中暂停」并保留，文件交给播放拉取，播放结束后自动检查并继续未完成的缓存；失败的任务可点击「重试失败项」或详情中的「重试」重新缓存。</p>
   </section>
 
   <section class="card hidden" id="pane-files" data-pane-content="files">
@@ -118,10 +118,12 @@
 <div id="manual-modal" class="overlay hidden">
   <div class="login-card pick-card">
     <div class="login-title">手动预缓存</div>
-    <p>选择某个文件夹或某个 .strm 文件，再选择缓存方式。点击文件可选中单个文件；不选文件则缓存当前文件夹。</p>
+    <p>选择某个文件夹或 .strm 文件，再选择缓存方式。点击目录行的「选择」可缓存整个文件夹（含子目录），点击 .strm 文件可多选；不选任何项则缓存当前文件夹。</p>
     <div class="pick-pathbar">
       <button type="button" class="btn ghost" id="manual-up">上级目录</button>
       <span id="manual-path" class="pick-path">/</span>
+      <button type="button" class="btn tiny ghost" id="manual-select-all" title="选中当前目录下的所有 .strm 文件">全选文件</button>
+      <button type="button" class="btn tiny ghost" id="manual-clear-sel" title="清空已选择的文件夹和文件">清空选择</button>
     </div>
     <div id="manual-selected" class="pick-selected">当前目标：文件夹 /</div>
     <div id="manual-list" class="pick-list"></div>
@@ -262,12 +264,14 @@ function manualTargetLabel(mode, value) {
   return '整集全部';
 }
 
-function manualSourceInfo(source) {
+function manualSourceInfo(source, kind, label) {
   const raw = String(source || '').replace(/^\/+/, '');
   const isFile = /\.strm$/i.test(raw);
+  const k = kind || (isFile ? 'file' : 'dir');
+  const text = label ? (label.startsWith('/') ? label : '/' + label) : (raw ? '/' + raw : '/');
   return {
-    kind: isFile ? 'STRM' : '目录',
-    label: raw ? '/' + raw : '/',
+    kind: k === 'file' ? 'STRM' : (k === 'multi' ? '多选' : '目录'),
+    label: text,
   };
 }
 
@@ -315,7 +319,7 @@ function renderManualBatchModal(d) {
   }
   MANUAL_OPEN_LAST = 'active';
   modal.classList.remove('hidden');
-  const src = manualSourceInfo(g.source);
+  const src = manualSourceInfo(g.source, g.source_kind, g.source_label);
   const target = g.target_bytes || g.goal_bytes || 0;
   const targetLabel = manualTargetLabel(g.mode, g.value);
   const p = Math.max(0, Math.min(100, g.pct || 0));
@@ -356,10 +360,10 @@ function renderManual(d) {
   const mb = $('#manual-body');
   const groups = (d.cache && d.cache.manual_groups) || [];
   if (!groups.length) {
-    mb.innerHTML = '<tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择某个文件夹或某个 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr>';
+    mb.innerHTML = '<tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择文件夹或多选 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr>';
   } else {
     mb.innerHTML = groups.map(g => {
-      const src = manualSourceInfo(g.source);
+      const src = manualSourceInfo(g.source, g.source_kind, g.source_label);
       const targetLabel = manualTargetLabel(g.mode, g.value);
       const p = Math.max(0, Math.min(100, g.pct || 0));
       const target = g.target_bytes || g.goal_bytes || 0;
@@ -389,7 +393,8 @@ function renderManual(d) {
 /* ---------------- 手动预缓存选择器 ---------------- */
 let MANUAL_PATH = '';
 let MANUAL_PARENT = null;
-let MANUAL_FILE = '';
+let MANUAL_SELECTED = new Set();
+let MANUAL_BROWSE = null;
 let MANUAL_LOADED = false;
 
 function manualModeState() {
@@ -408,20 +413,30 @@ function manualModeState() {
 }
 
 function renderManualModal(d) {
+  MANUAL_BROWSE = d;
   MANUAL_LOADED = true;
   MANUAL_PATH = d.path || '';
   MANUAL_PARENT = d.parent;
-  if (MANUAL_FILE && !(d.files || []).some(f => f.rel === MANUAL_FILE)) MANUAL_FILE = '';
   const pathText = '/' + MANUAL_PATH;
   $('#manual-path').textContent = pathText;
   $('#manual-up').disabled = MANUAL_PARENT === null || MANUAL_PARENT === undefined;
   const rows = [];
   (d.dirs || []).forEach(x => {
-    rows.push(`<div class="dir-item" data-mdir="${esc(x.rel)}"><span class="pick-kind">目录</span><span class="pick-name">${esc(x.name)}</span><span class="muted pick-count">${x.count} 个 STRM</span></div>`);
+    const sel = MANUAL_SELECTED.has(x.rel);
+    rows.push(`<div class="dir-item${sel ? ' selected' : ''}" data-mdir="${esc(x.rel)}">
+      <span class="pick-kind">目录</span>
+      <span class="pick-name">${esc(x.name)}</span>
+      <span class="muted pick-count">${x.count} 个 STRM</span>
+      <button type="button" class="btn tiny ghost pick-pick" data-mdir-toggle="${esc(x.rel)}" title="选择整个文件夹（含子目录）">${sel ? '已选' : '选择'}</button>
+    </div>`);
   });
   (d.files || []).forEach(x => {
-    const sel = MANUAL_FILE === x.rel ? ' selected' : '';
-    rows.push(`<div class="dir-item${sel}" data-mfile="${esc(x.rel)}"><span class="pick-kind">STRM</span><span class="pick-name">${esc(x.name)}</span></div>`);
+    const sel = MANUAL_SELECTED.has(x.rel);
+    rows.push(`<div class="dir-item${sel ? ' selected' : ''}" data-mfile="${esc(x.rel)}">
+      <span class="pick-check" aria-hidden="true">${sel ? '✓' : ''}</span>
+      <span class="pick-kind">STRM</span>
+      <span class="pick-name">${esc(x.name)}</span>
+    </div>`);
   });
   if (!rows.length) {
     rows.push('<div class="muted" style="padding:14px;font-size:14px">该目录下没有子目录或 .strm 文件</div>');
@@ -435,12 +450,15 @@ function renderManualModal(d) {
 
 function updateManualSelection() {
   const folder = '/' + MANUAL_PATH;
-  if (MANUAL_FILE) {
-    $('#manual-selected').textContent = `已选择文件：/${MANUAL_FILE}`;
-    $('#manual-start').textContent = '缓存选中文件';
+  const n = MANUAL_SELECTED.size;
+  const startBtn = $('#manual-start');
+  if (n > 0) {
+    const sample = Array.from(MANUAL_SELECTED).slice(0, 3).map(x => '/' + x).join('、');
+    $('#manual-selected').textContent = `已选择 ${n} 项：${sample}${n > 3 ? ' 等' : ''}`;
+    startBtn.textContent = `缓存选中的 ${n} 项`;
   } else {
-    $('#manual-selected').textContent = `当前目标：文件夹 ${folder}（未选择单个文件时缓存整个文件夹）`;
-    $('#manual-start').textContent = '缓存当前文件夹';
+    $('#manual-selected').textContent = `当前目标：文件夹 ${folder}（未选择任何项时缓存整个文件夹）`;
+    startBtn.textContent = '缓存当前文件夹';
   }
 }
 
@@ -458,7 +476,6 @@ async function openManualModal(path) {
 }
 
 async function startManualCache() {
-  const target = MANUAL_FILE || (MANUAL_PATH || '.');
   const mode = $('#manual-mode').value;
   const value = mode === 'full' ? 0 : Number($('#manual-value').value);
   if (mode !== 'full') {
@@ -466,11 +483,16 @@ async function startManualCache() {
     if (mode === 'percent' && value > 100) { $('#manual-msg').textContent = '百分比需在 1~100 之间'; return; }
     if (mode === 'minutes' && value > 1440) { $('#manual-msg').textContent = '分钟数需在 1~1440 之间'; return; }
   }
+  const body = { action: 'manual_cache', mode, value };
+  if (MANUAL_SELECTED.size > 0) body.sources = Array.from(MANUAL_SELECTED);
+  else body.source = MANUAL_PATH || '.';
   const btn = $('#manual-start');
   btn.disabled = true;
   try {
-    const d = await api('/api/action', { method: 'POST', body: { action: 'manual_cache', source: target, mode, value } });
+    const d = await api('/api/action', { method: 'POST', body });
     const cnt = d.result && d.result.count != null ? d.result.count : ((d.result && d.result.tasks) || []).length;
+    MANUAL_SELECTED.clear();
+    MANUAL_BROWSE = null;
     $('#manual-modal').classList.add('hidden');
     toast(`已加入手动预缓存（${cnt} 个文件）`, 'ok');
     await loadOverview();
@@ -606,7 +628,8 @@ document.addEventListener('click', async (e) => {
   const tab = e.target.closest('#home-tabs .subtab');
   if (tab) { switchHomePane(tab.dataset.pane); return; }
   if (e.target.closest('#btn-manual-new')) {
-    MANUAL_FILE = '';
+    MANUAL_SELECTED.clear();
+    MANUAL_BROWSE = null;
     $('#manual-mode').value = 'full';
     manualModeState();
     $('#manual-msg').textContent = '';
@@ -616,6 +639,20 @@ document.addEventListener('click', async (e) => {
   if (e.target.closest('#manual-cancel-btn')) { $('#manual-modal').classList.add('hidden'); return; }
   if (e.target.closest('#manual-up')) {
     if (MANUAL_LOADED && MANUAL_PARENT !== null && MANUAL_PARENT !== undefined) openManualModal(MANUAL_PARENT);
+    return;
+  }
+  if (e.target.closest('#manual-select-all')) {
+    if (MANUAL_BROWSE) {
+      (MANUAL_BROWSE.files || []).forEach(x => MANUAL_SELECTED.add(x.rel));
+      renderManualModal(MANUAL_BROWSE);
+    }
+    return;
+  }
+  if (e.target.closest('#manual-clear-sel')) {
+    if (MANUAL_SELECTED.size) {
+      MANUAL_SELECTED.clear();
+      if (MANUAL_BROWSE) renderManualModal(MANUAL_BROWSE);
+    }
     return;
   }
   if (e.target.closest('#manual-start')) { startManualCache(); return; }
@@ -668,14 +705,20 @@ document.addEventListener('click', async (e) => {
     if (LAST_OVERVIEW) renderManualBatchModal(LAST_OVERVIEW);
     return;
   }
+  const mdirToggle = e.target.closest('#manual-list [data-mdir-toggle]');
+  if (mdirToggle) {
+    const rel = mdirToggle.dataset.mdirToggle;
+    if (MANUAL_SELECTED.has(rel)) MANUAL_SELECTED.delete(rel); else MANUAL_SELECTED.add(rel);
+    if (MANUAL_BROWSE) renderManualModal(MANUAL_BROWSE);
+    return;
+  }
   const mdir = e.target.closest('#manual-list [data-mdir]');
-  if (mdir) { MANUAL_FILE = ''; openManualModal(mdir.dataset.mdir); return; }
+  if (mdir) { openManualModal(mdir.dataset.mdir); return; }
   const mfile = e.target.closest('#manual-list [data-mfile]');
   if (mfile) {
     const rel = mfile.dataset.mfile;
-    MANUAL_FILE = MANUAL_FILE === rel ? '' : rel;
-    $$('#manual-list [data-mfile]').forEach(el => el.classList.toggle('selected', el.dataset.mfile === MANUAL_FILE));
-    updateManualSelection();
+    if (MANUAL_SELECTED.has(rel)) MANUAL_SELECTED.delete(rel); else MANUAL_SELECTED.add(rel);
+    if (MANUAL_BROWSE) renderManualModal(MANUAL_BROWSE);
     return;
   }
   const pauseBtn = e.target.closest('[data-manual-pause]');
