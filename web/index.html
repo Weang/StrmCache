@@ -55,7 +55,12 @@
   <section class="card hidden" id="pane-manual" data-pane-content="manual">
     <div class="card-head">
       <h2>手动预缓存</h2>
-      <div><button class="btn small primary" id="btn-manual-new">选择文件夹 / STRM 文件</button></div>
+      <div class="manual-head-actions">
+        <label class="manual-parallel-wrap" for="c-parallel" title="手动预缓存并行数量（1~16）：选择文件夹时会拆分为多个文件同时缓存，修改后自动保存">
+          并行数量<input class="manual-parallel-input" id="c-parallel" type="number" min="1" max="16" step="1">
+        </label>
+        <button class="btn small primary" id="btn-manual-new">选择文件夹 / STRM 文件</button>
+      </div>
     </div>
     <div class="table-wrap">
       <table>
@@ -832,8 +837,39 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+/* ---------------- 手动预缓存并行数量 ---------------- */
+function renderParallelCaches(cfg) {
+  const el = $('#c-parallel');
+  if (!el) return;
+  const v = cfg && cfg.cache && cfg.cache.parallel_caches;
+  el.value = v == null ? 2 : v;
+}
+async function saveParallelCaches() {
+  const el = $('#c-parallel');
+  if (!el) return;
+  const raw = String(el.value || '').trim();
+  const n = parseInt(raw, 10);
+  if (!/^\d+$/.test(raw) || n < 1 || n > 16) {
+    toast('手动预缓存并行数量需要填写 1~16 的整数', 'err');
+    renderParallelCaches(CONFIG);
+    return;
+  }
+  if (CONFIG && CONFIG.cache && CONFIG.cache.parallel_caches === n) return;
+  try {
+    const d = await api('/api/config', { method: 'PUT', body: { config: { cache: { parallel_caches: n } } } });
+    CONFIG = d.config;
+    renderParallelCaches(CONFIG);
+    toast(`已保存：手动预缓存并行数量 ${n}`, 'ok');
+  } catch (err) {
+    toast(err.message || '保存失败', 'err');
+    renderParallelCaches(CONFIG);
+  }
+}
+
 switchHomePane(initialHomePane(), false);
-initPage({ onOverview: renderOverview, pollMs: 1000 });
+initPage({ onConfig: renderParallelCaches, onOverview: renderOverview, pollMs: 1000 });
+$('#c-parallel').addEventListener('change', saveParallelCaches);
+$('#c-parallel').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } });
 </script>
 </body>
 </html>

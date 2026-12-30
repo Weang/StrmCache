@@ -99,6 +99,13 @@ main{max-width:1680px; margin:0 auto; padding:18px 16px 40px; display:flex; flex
 }
 .card-head{display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px; flex-wrap:wrap}
 .card-head h2{font-size:15px; margin:0; font-weight:700}
+.manual-head-actions{display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+.manual-parallel-wrap{display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); font-weight:600; white-space:nowrap}
+.manual-parallel-input{
+  width:64px; background:var(--input); color:var(--text); border:1px solid var(--border);
+  border-radius:8px; padding:5px 8px; font-size:13px; font-family:inherit; outline:none; text-align:center;
+}
+.manual-parallel-input:focus{border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
 .note{font-size:12px; color:var(--muted); margin:10px 0 0; line-height:1.7}
 .table-wrap{overflow-x:auto; margin:0 -4px; padding:0 4px}
 table{border-collapse:collapse; width:100%; min-width:680px; font-size:13px}
@@ -112,7 +119,7 @@ tr:last-child td{border-bottom:none}
 .cell-input:focus{border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
 .cell-input.num{width:86px}
 .cell-input.wide{min-width:190px}
-td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:104px} td.w-sw{width:58px; text-align:center} td.w-act{width:112px; white-space:nowrap}
+td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:150px} td.w-sw{width:58px; text-align:center} td.w-act{width:112px; white-space:nowrap}
 .row-actions{display:flex; gap:6px}
 .switch{position:relative; display:inline-block; width:36px; height:20px; vertical-align:middle}
 .switch input{opacity:0; width:0; height:0; position:absolute}

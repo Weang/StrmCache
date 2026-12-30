@@ -76,8 +76,8 @@
 
   <section class="card group" id="group-prefetch" data-dirty>
     <div class="card-head">
-      <h2>下一集预取与手动预缓存</h2>
-      <span class="muted" style="font-size:12px">按 StrmCache 实际拉取进度触发下一集预取，手动任务按并行数量同时缓存</span>
+      <h2>下一集预取</h2>
+      <span class="muted" style="font-size:12px">按 StrmCache 实际拉取进度触发下一集预取</span>
     </div>
     <div class="form-grid">
       <div class="field">
@@ -96,16 +96,6 @@
         <label>预取时长阈值（分钟）</label>
         <input class="input" id="c-pf-min" type="number" min="0" max="720" step="1">
         <div class="hint">下一集取到该时长后停止并移出「正在拉取的任务」，缓存文件保留（0 = 拉满整集）</div>
-      </div>
-      <div class="field">
-        <label>手动预缓存并行数量</label>
-        <input class="input" id="c-parallel" type="number" min="1" max="16" step="1">
-        <div class="hint">1~16；选择文件夹时会拆分为多个文件同时缓存，重启后继续生效</div>
-      </div>
-      <div class="field span2" style="justify-content:flex-end">
-        <p class="note" style="margin:0">
-          手动预缓存按文件逐个显示，缓存到全部 / 指定百分比 / 指定分钟；已缓存数据与任务进度均持久化，重启后续传。
-        </p>
       </div>
     </div>
   </section>
@@ -146,7 +136,6 @@ function renderConfigForm(cfg) {
   setVal('#c-strm-refresh', rmin);
   setVal('#c-trigger', c.trigger_percent);
   setVal('#c-pf-min', c.prefetch_minutes == null ? 3 : c.prefetch_minutes);
-  setVal('#c-parallel', c.parallel_caches == null ? 2 : c.parallel_caches);
   setVal('#c-dir', c.dir);
   setVal('#c-strm', c.strm_root);
   setVal('#c-maxgb', c.max_size_gb);
@@ -170,7 +159,6 @@ function collectCache() {
       strm_refresh_minutes: numVal('#c-strm-refresh', 'STRM 索引刷新间隔'),
       trigger_percent: numVal('#c-trigger', '触发进度'),
       prefetch_minutes: numVal('#c-pf-min', '预取时长阈值'),
-      parallel_caches: numVal('#c-parallel', '手动预缓存并行数量'),
       dir: $('#c-dir').value.trim(),
       strm_root: $('#c-strm').value.trim(),
       max_size_gb: numVal('#c-maxgb', '缓存上限'),
