@@ -71,8 +71,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleDisplayName": "StrmCache",
             "CFBundleName": "StrmCache",
-            "CFBundleShortVersionString": "1.0.0",
-            "CFBundleVersion": "1.0.0",
+            "CFBundleShortVersionString": "1.1.0",
+            "CFBundleVersion": "1.1.0",
             "LSUIElement": True,
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "11.0",

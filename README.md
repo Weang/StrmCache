@@ -1,6 +1,6 @@
 [![StrmCache — 网盘挂载缓存网关](docs/strmcache-banner.svg)](docs/strmcache-banner.svg)
 
-[![StrmCache](https://img.shields.io/badge/StrmCache-v1.0.0-6366f1?style=for-the-badge)](https://github.com/Weang/StrmCache)
+[![StrmCache](https://img.shields.io/badge/StrmCache-v1.1.0-6366f1?style=for-the-badge)](https://github.com/Weang/StrmCache)
 [![Python](https://img.shields.io/badge/Python-3.13%20%7C%20stdlib-3776ab?style=for-the-badge)](https://www.python.org/)
 [![Deploy](https://img.shields.io/badge/Docker%20%7C%20NAS-ready-0ea5e9?style=for-the-badge)](https://github.com/Weang/StrmCache)
 [![Release](https://img.shields.io/github/v/release/Weang/StrmCache?style=for-the-badge&color=22c55e)](https://github.com/Weang/StrmCache/releases)
@@ -49,7 +49,7 @@ flowchart LR
 ```yaml
 services:
   strmcache:
-    image: ghcr.io/weang/strmcache:latest   # 固定版本可改为 ghcr.io/weang/strmcache:1.0.0
+    image: ghcr.io/weang/strmcache:latest   # 固定版本可改为 ghcr.io/weang/strmcache:1.1.0
     container_name: strmcache
     restart: unless-stopped
     init: true
@@ -101,8 +101,8 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 
 | 平台 | 安装包 | 说明 |
 |---|---|---|
-| macOS（Apple Silicon） | `StrmCache-1.0.0-macOS-arm64.dmg` | 打开后把 StrmCache 拖入「应用程序」 |
-| Windows（x64） | `StrmCache-Setup-1.0.0-win-x64.exe` | 双击安装，无需管理员权限 |
+| macOS（Apple Silicon） | `StrmCache-1.1.0-macOS-arm64.dmg` | 打开后把 StrmCache 拖入「应用程序」 |
+| Windows（x64） | `StrmCache-Setup-1.1.0-win-x64.exe` | 双击安装，无需管理员权限 |
 
 - 启动后常驻系统托盘 / 菜单栏并自动用默认浏览器打开 `http://127.0.0.1:5210`；托盘菜单可「打开管理界面」「打开数据目录」「退出 StrmCache」。
 - 配置与数据目录：macOS `~/Library/Application Support/StrmCache`，Windows `%APPDATA%\StrmCache`；默认缓存目录为 `~/Movies/StrmCache` / `~/Videos/StrmCache`，默认 STRM 目录 `~/Strm`，均可在页面中修改。

@@ -1,6 +1,6 @@
 services:
   strmcache:
-    image: ghcr.io/weang/strmcache:latest   # 固定版本可改为 ghcr.io/weang/strmcache:1.0.0
+    image: ghcr.io/weang/strmcache:latest   # 固定版本可改为 ghcr.io/weang/strmcache:1.1.0
     container_name: strmcache
     restart: unless-stopped
     init: true

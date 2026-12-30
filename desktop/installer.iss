@@ -1,7 +1,7 @@
 ; StrmCache Windows 安装包（Inno Setup 6）
 ; 构建前需先执行：pyinstaller --noconfirm --clean desktop\strmcache.spec
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"
 #endif
 
 #define MyAppName "StrmCache"

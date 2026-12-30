@@ -45,7 +45,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import media_proxy
 
 # --------------------------------------------------------------------------- constants
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 
