@@ -1373,12 +1373,27 @@ _DISPLAY_YEAR_SUFFIX_RE = re.compile(r"\s*[\(（\[]\s*(?:19|20)\d{2}\s*[\)）\]]
 _DISPLAY_TAGGED_TITLE_RE = re.compile(r"^(.*?)\s+(S\d{1,3}E\d{1,4})$", re.I)
 
 
-def _normalize_display_title(title: str) -> str:
-    """统一剧集显示名：去掉剧名尾部年份标记，避免同一剧集有的来自媒体库标题、有的来自目录名而不一致。"""
+def _display_series_year(rel: str) -> str:
+    """取季目录上一级剧集目录名里的年份后缀（如「谷雨 (2026)」->「 (2026)」）。"""
+    parts = safe_rel_path(rel).split("/")
+    for i in range(len(parts) - 1):
+        if _DISPLAY_SEASON_DIR_RE.search(parts[i]) or SEASON_CN_RE.search(parts[i]):
+            if i > 0:
+                m = _DISPLAY_YEAR_SUFFIX_RE.search(parts[i - 1].strip())
+                if m:
+                    return m.group(0)
+            break
+    return ""
+
+
+def _normalize_display_title(title: str, year: str = "") -> str:
+    """统一剧集显示名：按剧集目录年份补齐/规范年份后缀，避免同一剧集有的带年份有的不带。"""
     m = _DISPLAY_TAGGED_TITLE_RE.match(str(title or "").strip())
     if not m:
         return str(title or "")
-    series = _DISPLAY_YEAR_SUFFIX_RE.sub("", m.group(1)).strip(" -_.·")
+    series = _DISPLAY_YEAR_SUFFIX_RE.sub("", m.group(1)).rstrip(" -_.·")
+    if year:
+        series = f"{series}{year}".strip()
     tag = re.sub(r"(?i)^s(\d{1,3})e(\d{1,4})$", lambda x: f"S{int(x.group(1)):02d}E{int(x.group(2)):02d}", m.group(2))
     return f"{series} {tag}" if series else tag
 
@@ -1410,10 +1425,11 @@ def display_title(rel: str, title_map: dict | None = None) -> str:
     s = safe_rel_path(rel)
     if not s:
         return ""
+    year = _display_series_year(s)
     if title_map:
         hit = title_map.get(_title_key(s))
         if hit:
-            return _normalize_display_title(hit)
+            return _normalize_display_title(hit, year)
     parts = s.split("/")
     stem = os.path.splitext(parts[-1])[0].strip()
     ep = _display_episode(s)
@@ -1439,7 +1455,7 @@ def display_title(rel: str, title_map: dict | None = None) -> str:
         elif len(parts) >= 2:
             series = parts[-2].strip()
     tag = f"S{ep[0]:02d}E{ep[1]:02d}"
-    return _normalize_display_title(f"{series} {tag}" if series else tag)
+    return _normalize_display_title(f"{series} {tag}" if series else tag, year)
 
 
 def media_library_title(data: dict) -> str:
