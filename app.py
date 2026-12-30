@@ -1375,6 +1375,7 @@ def parse_episode_num(fp: str) -> tuple[int, int] | None:
 _DISPLAY_EP_RE = re.compile(r"(?i)(?<![a-z0-9])s(\d{1,3})\s*[._\-\s]?\s*e(?:p)?(\d{1,4})(?![0-9])")
 _DISPLAY_EP_NUM_RE = re.compile(r"(?i)(?<![a-z0-9])(?:e(?:p)?|第)\s*(\d{1,4})\s*(?:集|话|期)?(?![0-9])")
 _DISPLAY_SEASON_DIR_RE = re.compile(r"(?i)(?:season[._\-\s]*|s[._\-\s]*)(\d{1,3})(?:$|[^0-9])")
+_DISPLAY_TECH_RE = re.compile(r"(?i)(?:\b\d{3,4}p\b|web-?dl|blu-?ray|bdrip|brrip|remux|hdr10?|dolby|ddp\d|dts|x26[45]|h\.?26[45]|hevc|atmos)")
 
 
 def _display_episode(rel: str) -> tuple[int, int] | None:
@@ -1412,6 +1413,9 @@ def display_title(rel: str, title_map: dict | None = None) -> str:
     stem = os.path.splitext(parts[-1])[0].strip()
     ep = _display_episode(s)
     if ep is None:
+        # 电影常见命名：目录是片名，文件是压制参数串（如 2160p.WEB-DL.H.265）
+        if _DISPLAY_TECH_RE.search(stem) and len(parts) >= 2:
+            return parts[-2].strip() or stem
         return stem or parts[-1]
     # 季目录（Season 01 / S01 / 第1季）的上一级通常就是剧集目录名
     season_idx = -1

@@ -150,6 +150,8 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:150px} td.w-sw{wid
 .mini-bar{height:5px; border-radius:999px; background:var(--track); overflow:hidden; min-width:70px}
 .mini-bar > i{display:block; height:100%; background:var(--accent)}
 .cell-name{max-width:560px; overflow:hidden; white-space:nowrap}
+.cell-name-wrap{display:flex; align-items:center; gap:4px; max-width:720px; min-width:0}
+.cell-name-wrap .cell-name{min-width:0}
 .muted{color:var(--muted)}
 .pct-text{font-size:12px; font-weight:700; margin-top:2px}
 .goal-size{color:var(--accent); font-weight:700; white-space:nowrap}
@@ -223,9 +225,10 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:150px} td.w-sw{wid
 }
 .info-tip:hover{color:var(--accent); border-color:var(--accent)}
 .tip-pop{
-  position:fixed; z-index:120; max-width:280px; padding:9px 12px; border-radius:9px;
+  position:fixed; z-index:120; max-width:min(520px, 80vw); padding:9px 12px; border-radius:9px;
   background:#0f172a; color:#f8fafc; font-size:12px; line-height:1.6;
   box-shadow:0 10px 30px rgba(0,0,0,.28); pointer-events:none;
+  word-break:break-all; white-space:pre-wrap;
 }
 .pick-card .login-title{font-size:20px}
 .pick-card > p{font-size:14px; line-height:1.65}
