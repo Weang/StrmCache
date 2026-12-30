@@ -224,6 +224,12 @@ td.w-num{width:96px} td.w-prefix{width:120px} td.w-kind{width:150px} td.w-sw{wid
   line-height:1; cursor:help; vertical-align:middle;
 }
 .info-tip:hover{color:var(--accent); border-color:var(--accent)}
+.path-tip-icon{
+  display:inline-flex; align-items:center; justify-content:center; flex:none;
+  width:15px; height:15px; margin-left:5px; color:var(--muted); cursor:help; vertical-align:middle;
+}
+.path-tip-icon svg{width:14px; height:14px; display:block}
+.path-tip-icon:hover{color:var(--accent)}
 .tip-pop{
   position:fixed; z-index:120; max-width:min(520px, 80vw); padding:9px 12px; border-radius:9px;
   background:#0f172a; color:#f8fafc; font-size:12px; line-height:1.6;
