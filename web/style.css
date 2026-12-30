@@ -313,6 +313,7 @@ td{padding:11px 12px}
 .cell-input,.field .input{font-size:15px; padding:10px 12px}
 .field label{font-size:14px}
 .field .hint{font-size:13px; line-height:1.55}
+.setting-line{padding:10px 12px; min-height:46px}
 .setting-line .txt{font-size:15px}
 .setting-line .desc{font-size:13px}
 .note{font-size:14px; line-height:1.65; margin-top:12px}
