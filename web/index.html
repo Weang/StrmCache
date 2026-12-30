@@ -456,8 +456,7 @@ function renderManualModal(d) {
     rows.push(`<div class="dir-item${sel ? ' selected' : ''}" data-mfile="${esc(x.rel)}">
       <span class="pick-check" aria-hidden="true">${sel ? '✓' : ''}</span>
       <span class="pick-kind">STRM</span>
-      <span class="pick-name">${esc(displayNameOf(x, x.rel))}</span>
-      ${pathTip(x.rel)}
+      <span class="pick-name" title="${esc(x.rel)}">${esc(displayNameOf(x, x.rel))}</span>
     </div>`);
   });
   if (!rows.length) {
@@ -491,7 +490,7 @@ async function openManualModal(path) {
     const q = path ? ('?path=' + encodeURIComponent(path)) : '';
     const d = await api('/api/strm/browse' + q);
     renderManualModal(d);
-    $('#manual-msg').textContent = d.file_total != null ? `当前目录 ${d.file_total} 个 .strm 文件` : '';
+    $('#manual-msg').textContent = '';
   } catch (err) {
     $('#manual-msg').textContent = err.message || '读取 STRM 目录失败';
   }
