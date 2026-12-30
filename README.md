@@ -66,7 +66,7 @@ services:
       WEB_DIR: /app/web
       ADMIN_PORT: "5210"
       STRM_ROOT: /strm
-      ALLOWED_CACHE_ROOTS: "${CACHE_ROOT:-/data/cache}:${EXTRA_CACHE_ROOTS:-}"
+      ALLOWED_CACHE_ROOTS: "${CACHE_ROOT:-/data/cache}:${EXTRA_CACHE_ROOTS:-/data/cache}"
     volumes:
       - ./config:/app/config
       - ./data:/app/data
