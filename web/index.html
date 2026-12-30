@@ -234,10 +234,11 @@ function renderTasks(d) {
   } else {
     tb.innerHTML = pullTasks.map(t => {
       const full = t.rel_path || t.name;
+      const shown = t.display || full;
       const p = Math.max(0, Math.min(100, t.pct || 0));
       const err = t.failed_reason ? `<div class="muted" style="font-size:11px" title="${esc(t.failed_reason)}">${esc(midTruncate(t.failed_reason, 34))}</div>` : '';
       return `<tr>
-        <td><div class="cell-name" style="max-width:720px" title="${esc(full)}">${esc(midTruncate(full, 90))}</div>${err}</td>
+        <td><div class="cell-name" style="max-width:720px" title="${esc(full)}">${esc(midTruncate(shown, 90))}</div>${err}</td>
         <td>${fmtBytes(t.cached_bytes)}</td>
         <td><div class="mini-bar"><i style="width:${p}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${p.toFixed(1)}%</div></td>
         <td>${fmtSpeed(t.speed_bps)}</td>
@@ -342,12 +343,13 @@ function renderManualBatchModal(d) {
   const items = g.items || [];
   const rows = items.map(it => {
     const rel = it.rel || it.name || '';
+    const shown = it.display || rel;
     const ip = Math.max(0, Math.min(100, it.pct || 0));
     const itTarget = it.goal_bytes || it.total_bytes || 0;
     const msg = it.error ? `<div class="muted" style="font-size:11px" title="${esc(it.error)}">${esc(midTruncate(it.error, 44))}</div>` : '';
     const sol = it.status === 'running' ? (it.speed_bps > 0 ? fmtSpeed(it.speed_bps) : '-') : '-';
     return `<tr>
-      <td><div class="cell-name mid-path" title="${esc(rel)}">${midPathHtml(rel)}</div>${msg}</td>
+      <td><div class="cell-name mid-path" title="${esc(rel)}">${midPathHtml(shown)}</div>${msg}</td>
       <td><strong>${fmtBytes(it.cached_bytes)}</strong>${itTarget > 0 ? `<div class="muted" style="font-size:11px">/ ${fmtBytes(itTarget)}</div>` : ''}</td>
       <td>
         <div class="mini-bar"><i style="width:${ip}%"></i></div>
@@ -544,7 +546,7 @@ function renderFolderView() {
   directFiles.forEach(f => {
     rows.push(`<div class="folder-row">
       <span class="pick-kind">文件</span>
-      <span class="pick-name" title="${esc(f.rel)}">${esc(f.name)}</span>
+      <span class="pick-name" title="${esc(f.rel)}">${esc(f.display || f.name)}</span>
       <span class="folder-size">${fmtBytes(f.size)}<span class="muted" style="font-size:11px"> · ${(f.pct || 0).toFixed(1)}%</span></span>
       ${protectBtn(f.rel, f.protected, paths)}
     </div>`);
@@ -581,9 +583,11 @@ function renderCachedFiles(d) {
     fb.innerHTML = '<tr><td colspan="5" class="empty">缓存目录中没有视频文件</td></tr>';
   } else {
     fb.innerHTML = allFiles.map(f => {
+      const full = f.rel || f.name;
+      const shown = f.display || full;
       const p = Math.max(0, Math.min(100, f.pct || 0));
       return `<tr>
-        <td><div class="cell-name" style="max-width:720px" title="${esc(f.rel)}">${esc(midTruncate(f.rel || f.name, 90))}</div></td>
+        <td><div class="cell-name" style="max-width:720px" title="${esc(full)}">${esc(midTruncate(shown, 90))}</div></td>
         <td>${fmtBytes(f.size)}</td>
         <td><div class="mini-bar"><i style="width:${p}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${p.toFixed(1)}%</div></td>
         <td>${f.total > 0 ? fmtBytes(f.total) : '-'}</td>

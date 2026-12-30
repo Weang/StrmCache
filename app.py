@@ -1371,6 +1371,84 @@ def parse_episode_num(fp: str) -> tuple[int, int] | None:
     return (int(sm.group(1)) if sm else 1), ep
 
 
+# 展示名解析：路径 -> 「剧名 S01E02」或电影名（仅影响界面显示，不改动磁盘路径与缓存映射）
+_DISPLAY_EP_RE = re.compile(r"(?i)(?<![a-z0-9])s(\d{1,3})\s*[._\-\s]?\s*e(?:p)?(\d{1,4})(?![0-9])")
+_DISPLAY_EP_NUM_RE = re.compile(r"(?i)(?<![a-z0-9])(?:e(?:p)?|第)\s*(\d{1,4})\s*(?:集|话|期)?(?![0-9])")
+_DISPLAY_SEASON_DIR_RE = re.compile(r"(?i)(?:season[._\-\s]*|s[._\-\s]*)(\d{1,3})(?:$|[^0-9])")
+
+
+def _display_episode(rel: str) -> tuple[int, int] | None:
+    base = os.path.splitext(os.path.basename(rel))[0].strip()
+    if re.fullmatch(r"(?:19|20)\d{2}", base):
+        return None  # 4 位年份（如 2012.mp4）按电影处理
+    m = _DISPLAY_EP_RE.search(base)
+    if m:
+        season, ep = int(m.group(1)), int(m.group(2))
+        if 1 <= season <= 99 and 1 <= ep <= 999:
+            return season, ep
+    ep = parse_episode_num(rel)
+    if ep and 1 <= ep[0] <= 99 and 1 <= ep[1] <= 999 and not re.fullmatch(r"(?:19|20)\d{2}", base):
+        return ep
+    return None
+
+
+def _title_key(rel: str) -> str:
+    return os.path.splitext(safe_rel_path(rel))[0].lower()
+
+
+def display_title(rel: str, title_map: dict | None = None) -> str:
+    """把缓存/STRM 相对路径转成可读标题：剧集为「剧名 SXXEXX」，电影为「片名」。
+
+    优先使用媒体库反代解析出的官方标题；否则从季目录/文件名推断，覆盖全部条目。
+    """
+    s = safe_rel_path(rel)
+    if not s:
+        return ""
+    if title_map:
+        hit = title_map.get(_title_key(s))
+        if hit:
+            return hit
+    parts = s.split("/")
+    stem = os.path.splitext(parts[-1])[0].strip()
+    ep = _display_episode(s)
+    if ep is None:
+        return stem or parts[-1]
+    # 季目录（Season 01 / S01 / 第1季）的上一级通常就是剧集目录名
+    season_idx = -1
+    for i in range(len(parts) - 1):
+        if _DISPLAY_SEASON_DIR_RE.search(parts[i]) or SEASON_CN_RE.search(parts[i]):
+            season_idx = i
+            break
+    series = parts[season_idx - 1].strip() if season_idx > 0 else ""
+    if not series:
+        # 没有季目录时，从文件名剥离 SXXEXX / EXX / 第XX集 等标记，剩余部分即剧名
+        clean = _DISPLAY_EP_RE.sub(" ", stem)
+        clean = _DISPLAY_EP_NUM_RE.sub(" ", clean)
+        clean = re.sub(r"[\s._\-]+", " ", clean).strip(" -_.[]()")
+        if clean and not clean.isdigit() and clean.lower() != stem.lower():
+            series = clean
+        elif len(parts) >= 2:
+            series = parts[-2].strip()
+    tag = f"S{ep[0]:02d}E{ep[1]:02d}"
+    return f"{series} {tag}" if series else tag
+
+
+def media_library_title(data: dict) -> str:
+    """从 Emby / Jellyfin / 飞牛影视的 /Items/{id} 响应提取官方标题。"""
+    if not isinstance(data, dict):
+        return ""
+    name = str(data.get("Name") or "").strip()
+    if str(data.get("Type") or "").lower() == "episode":
+        series = str(data.get("SeriesName") or "").strip() or name
+        try:
+            season = int(data.get("SeasonNumber") or 1)
+            index = int(data.get("IndexNumber") or 0)
+        except (TypeError, ValueError):
+            return series
+        return f"{series} S{season:02d}E{index:02d}" if index > 0 else series
+    return name
+
+
 def season_dir_key(path: str):
     name = os.path.basename(path)
     sm = SEASON_DIR_RE.search(name) or SEASON_CN_RE.search(name)
@@ -2093,6 +2171,12 @@ class Engine:
         url_path = idx.url_for(fp)
         if not url_path:
             return None
+        # 记录媒体库官方标题，供任务/缓存列表显示「电影名」或「剧名 SXXEXX」
+        title = media_library_title(data)
+        if title:
+            rel = idx._rel_of(fp)
+            if rel:
+                self.proxy_state.put_title(_title_key(rel), title)
         strm_target = self._strm_target_for_path(url_path, proxy)
         if not strm_target:
             return None
@@ -3945,7 +4029,8 @@ class Engine:
             "path": rel,
             "parent": parent,
             "dirs": dirs_sorted,
-            "files": [{"name": os.path.basename(rp), "rel": rp} for rp in files_sorted],
+            "files": [{"name": os.path.basename(rp), "rel": rp,
+                       "display": display_title(rp, self.proxy_state.titles)} for rp in files_sorted],
             "file_total": file_total,
             "truncated": truncated,
             "strm_total": len(rels),
@@ -5025,6 +5110,7 @@ class Engine:
                 files.append({
                     "rel": rel,
                     "name": fn,
+                    "display": display_title(rel, self.proxy_state.titles),
                     "size": cached,
                     "total": tot,
                     "pct": pct,
@@ -5272,6 +5358,7 @@ class Engine:
                 tasks.append({
                     "key": key,
                     "name": e.rel_path[:120],
+                    "display": display_title(e.rel_path, self.proxy_state.titles),
                     "rel_path": e.rel_path,
                     "status": status,  # active
                     "kind": "playing" if is_play else "prefetch",
@@ -5348,6 +5435,7 @@ class Engine:
                 "batch": self._batch_of(t),
                 "rel": t.get("rel", ""),
                 "name": t.get("name") or os.path.basename(str(t.get("rel") or "")),
+                "display": display_title(t.get("rel") or ent_rel or t.get("name") or "", self.proxy_state.titles),
                 "source": t.get("source", ""),
                 "source_kind": t.get("source_kind", ""),
                 "source_label": t.get("source_label", ""),

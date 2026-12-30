@@ -129,6 +129,7 @@ class ProxyState:
         self._lock = threading.RLock()
         self.auth: dict[str, dict] = {}
         self.items: dict[tuple[str, str], tuple[str, str, str]] = {}
+        self.titles: dict[str, str] = {}  # 无扩展名相对路径 -> 媒体库官方标题
 
     def remember_auth(self, target: str, headers, raw_path: str) -> bool:
         """从客户端请求头/URL 捕获媒体库认证信息，供服务端解析 itemId -> STRM 路径。"""
@@ -172,3 +173,7 @@ class ProxyState:
     def put_item(self, target: str, item_id: str, resolved: tuple[str, str, str]):
         with self._lock:
             self.items[(target, item_id)] = resolved
+
+    def put_title(self, key: str, title: str):
+        with self._lock:
+            self.titles[key] = title
