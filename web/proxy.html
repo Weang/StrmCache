@@ -40,7 +40,6 @@
             <th>名称</th>
             <th>监听端口</th>
             <th>媒体库地址</th>
-            <th class="w-kind">类型</th>
             <th>操作</th>
           </tr>
         </thead>
@@ -56,7 +55,6 @@
           <tr><td>名称</td><td><code>飞牛影视</code>（自己起个好认的名字）</td></tr>
           <tr><td>监听端口</td><td><code>5303</code>（给播放器填的新媒体库端口）</td></tr>
           <tr><td>媒体库地址</td><td><code>http://192.168.1.1:8005</code>（飞牛影视实际运行的地址和 HTTP 端口）</td></tr>
-          <tr><td>类型</td><td><b>飞牛影视</b>（Emby 选 Emby，Jellyfin 选 Jellyfin）</td></tr>
           <tr><td>启用</td><td><b>开启</b>（添加的反代默认就会走播放缓存与下一集预取）</td></tr>
         </table>
       </div>
@@ -74,7 +72,7 @@
         <ul>
           <li><b>「媒体库地址」填飞牛原来的端口</b>（如 <code>8005</code>），<code>5303</code> 是给播放器填的新地址，两者不要填反。</li>
           <li><b>要改的是播放器里的服务器地址</b>，不是改飞牛影视本身；播放器如果还连着 <code>8005</code>，流量就不经过 StrmCache，也不会产生缓存和下一集预取。</li>
-          <li><b>类型必须选对</b>：飞牛影视选「飞牛影视」，Emby / Jellyfin 选各自类型，选错会识别不出播放流、无法缓存。本页依赖 <a href="/routes">「路由转发」</a> 中至少一条已启用的 STRM 路由，用来把播放流对应回 STRM 路径。</li>
+          <li>本页依赖 <a href="/routes">「路由转发」</a> 中至少一条已启用的 STRM 路由，用来把播放流对应回 STRM 路径；飞牛影视 / Emby / Jellyfin 使用同一套协议，无需选择类型。</li>
           <li><b>容器里不要写 <code>127.0.0.1</code></b> 指向宿主机上的飞牛影视，应写宿主机局域网 IP（如 <code>192.168.1.1</code>）；新增监听端口需在 <code>docker-compose.yml</code> 的 <code>ports</code> 中发布并重建容器。</li>
           <li>端口不能与管理端口 <code>5210</code>、其他路由或反代重复；飞牛影视里本地磁盘的普通视频（非 STRM）会带着认证信息原样透传，不会写入缓存。</li>
         </ul>
@@ -91,21 +89,12 @@
 
 <script src="/common.js"></script>
 <script>
-const KIND_LABELS = { emby: 'Emby', jellyfin: 'Jellyfin', fnos: '飞牛影视' };
-
-function kindOptions(selected) {
-  return Object.entries(KIND_LABELS)
-    .map(([v, label]) => `<option value="${v}"${selected === v ? ' selected' : ''}>${label}</option>`)
-    .join('');
-}
-
 function proxyRowHtml(p) {
   return `<tr>
     <td class="w-sw"><label class="switch"><input type="checkbox" data-f="enabled" ${p.enabled ? 'checked' : ''}><span></span></label></td>
     <td><input class="cell-input" data-f="name" value="${esc(p.name)}" placeholder="名称"></td>
     <td class="w-num"><input class="cell-input num" data-f="listen" type="number" min="1024" max="65535" value="${esc(p.listen)}" placeholder="5303"></td>
     <td><input class="cell-input wide" data-f="target" value="${esc(p.target)}" placeholder="http://192.168.1.1:8096"></td>
-    <td class="w-kind"><select class="cell-input" data-f="kind">${kindOptions(p.kind || 'emby')}</select></td>
     <td class="w-act"><div class="row-actions"><button class="btn tiny ghost" data-act="test">测试</button><button class="btn tiny danger" data-act="del">删除</button></div></td>
   </tr>`;
 }
@@ -113,7 +102,7 @@ function proxyRowHtml(p) {
 function renderProxies(proxies) {
   const body = $('#proxy-body');
   if (!proxies.length) {
-    body.innerHTML = '<tr><td colspan="6" class="empty">还没有媒体库反向代理，点击右上角「添加反代」</td></tr>';
+    body.innerHTML = '<tr><td colspan="5" class="empty">还没有媒体库反向代理，点击右上角「添加反代」</td></tr>';
     return;
   }
   body.innerHTML = proxies.map(proxyRowHtml).join('');
@@ -141,7 +130,6 @@ function collectProxies() {
       name,
       listen,
       target,
-      kind: get('kind').value,
       enabled: get('enabled').checked,
     };
   }).filter(Boolean);
@@ -181,7 +169,7 @@ document.addEventListener('click', (e) => {
     let nextPort = 5303;
     while (usedPorts.includes(nextPort) || routePorts.includes(nextPort) || nextPort === META.admin_port) nextPort++;
     body.insertAdjacentHTML('beforeend', proxyRowHtml({
-      name: '新媒体库', listen: nextPort, target: 'http://192.168.1.1:8096', kind: 'emby', enabled: true,
+      name: '新媒体库', listen: nextPort, target: 'http://192.168.1.1:8096', enabled: true,
     }));
     markDirty();
     const last = body.lastElementChild;

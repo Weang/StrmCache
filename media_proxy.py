@@ -4,7 +4,7 @@
   * 识别播放流路径（如 /emby/Videos/{id}/stream），并归一化为稳定的缓存路径；
   * 识别客户端播放进度上报路径（Sessions/Playing/Progress/Stopped），解析 PositionTicks；
   * 保存客户端认证头（X-Emby-Authorization / X-Emby-Token / UserId）与 itemId 解析缓存；
-  * 推断媒体库类型（emby / jellyfin / fnos），以及识别旧版本里混在路由中的媒体库配置。
+  * 识别旧版本里混在路由中的媒体库配置。
 
 把媒体库播放流复用为 STRM 缓存 key、触发下一集预取等工作由 app.py 的 Engine 完成，
 本模块不直接访问缓存或网络。
@@ -16,9 +16,7 @@ import re
 import threading
 from urllib.parse import parse_qs, urlsplit
 
-KINDS = {"emby": "Emby", "jellyfin": "Jellyfin", "fnos": "飞牛影视"}
-
-# Emby / Jellyfin / 飞牛影视 的视频播放流路径，
+# Emby / Jellyfin / 飞牛影视 的视频播放流路径（三者协议一致），
 # 例如 /emby/Videos/{itemId}/stream、/Videos/{itemId}/stream.mkv、/Items/{id}/Download。
 STREAM_RE = re.compile(
     r"(?i)^(?:/emby)?/(?:videos|items)/([0-9a-f]{32})/(?:stream(?:\.[a-z0-9]{1,8})?|original|download)$"
@@ -70,20 +68,6 @@ def parse_progress(path: str, body: bytes) -> dict | None:
         ticks = None
     sec = ticks / 10000000.0 if ticks is not None and ticks >= 0 else None
     return {"item_id": item_id, "sec": sec, "paused": paused, "stopped": stopped}
-
-
-def normalize_kind(raw) -> str:
-    s = str(raw or "").strip().lower()
-    return s if s in KINDS else ""
-
-
-def guess_kind(name: str = "", target: str = "") -> str:
-    text = f"{name} {target}".lower()
-    if "jellyfin" in text:
-        return "jellyfin"
-    if "飞牛" in text or "fnos" in text:
-        return "fnos"
-    return "emby"
 
 
 def looks_like_library(name: str = "", target: str = "") -> bool:

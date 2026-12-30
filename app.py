@@ -492,9 +492,7 @@ def normalize_config(raw, old: dict | None = None) -> dict:
         for r in raw["routes"]:
             if isinstance(r, dict) and media_proxy.looks_like_library(r.get("name"), r.get("target")):
                 moved = dict(r)
-                moved["kind"] = media_proxy.normalize_kind(moved.get("kind")) or media_proxy.guess_kind(
-                    str(moved.get("name") or ""), str(moved.get("target") or "")
-                )
+                moved.pop("kind", None)
                 moved["cache_play"] = True
                 migrated_proxies.append(moved)
             else:
@@ -545,11 +543,6 @@ def normalize_config(raw, old: dict | None = None) -> dict:
                 "cache_play": True,
                 "enabled": _bool_field(r.get("enabled"), True),
             }
-            if is_proxy:
-                kind = media_proxy.normalize_kind(r.get("kind"))
-                if r.get("kind") not in (None, "") and not kind:
-                    raise ConfigError(f"媒体库反代「{name}」类型无效，仅支持 emby / jellyfin / fnos")
-                entry["kind"] = kind or media_proxy.guess_kind(name, target)
             out.append(entry)
         return out
 
@@ -6247,10 +6240,7 @@ class Hub:
 
         def entry_brief(r: dict, module: str | None = None) -> dict:
             mod = module or r.get("module", "route")
-            item = {"name": r["name"], "prefix": r["prefix"], "target": r["target"], "module": mod}
-            if mod == "proxy":
-                item["kind"] = r.get("kind", "emby")
-            return item
+            return {"name": r["name"], "prefix": r["prefix"], "target": r["target"], "module": mod}
 
         with self.routes_lock:
             port_routes = dict(self.port_routes)
