@@ -1369,6 +1369,18 @@ _DISPLAY_EP_RE = re.compile(r"(?i)(?<![a-z0-9])s(\d{1,3})\s*[._\-\s]?\s*e(?:p)?(
 _DISPLAY_EP_NUM_RE = re.compile(r"(?i)(?<![a-z0-9])(?:e(?:p)?|第)\s*(\d{1,4})\s*(?:集|话|期)?(?![0-9])")
 _DISPLAY_SEASON_DIR_RE = re.compile(r"(?i)(?:season[._\-\s]*|s[._\-\s]*)(\d{1,3})(?:$|[^0-9])")
 _DISPLAY_TECH_RE = re.compile(r"(?i)(?:\b\d{3,4}p\b|web-?dl|blu-?ray|bdrip|brrip|remux|hdr10?|dolby|ddp\d|dts|x26[45]|h\.?26[45]|hevc|atmos)")
+_DISPLAY_YEAR_SUFFIX_RE = re.compile(r"\s*[\(（\[]\s*(?:19|20)\d{2}\s*[\)）\]]\s*$")
+_DISPLAY_TAGGED_TITLE_RE = re.compile(r"^(.*?)\s+(S\d{1,3}E\d{1,4})$", re.I)
+
+
+def _normalize_display_title(title: str) -> str:
+    """统一剧集显示名：去掉剧名尾部年份标记，避免同一剧集有的来自媒体库标题、有的来自目录名而不一致。"""
+    m = _DISPLAY_TAGGED_TITLE_RE.match(str(title or "").strip())
+    if not m:
+        return str(title or "")
+    series = _DISPLAY_YEAR_SUFFIX_RE.sub("", m.group(1)).strip(" -_.·")
+    tag = re.sub(r"(?i)^s(\d{1,3})e(\d{1,4})$", lambda x: f"S{int(x.group(1)):02d}E{int(x.group(2)):02d}", m.group(2))
+    return f"{series} {tag}" if series else tag
 
 
 def _display_episode(rel: str) -> tuple[int, int] | None:
@@ -1401,7 +1413,7 @@ def display_title(rel: str, title_map: dict | None = None) -> str:
     if title_map:
         hit = title_map.get(_title_key(s))
         if hit:
-            return hit
+            return _normalize_display_title(hit)
     parts = s.split("/")
     stem = os.path.splitext(parts[-1])[0].strip()
     ep = _display_episode(s)
@@ -1427,7 +1439,7 @@ def display_title(rel: str, title_map: dict | None = None) -> str:
         elif len(parts) >= 2:
             series = parts[-2].strip()
     tag = f"S{ep[0]:02d}E{ep[1]:02d}"
-    return f"{series} {tag}" if series else tag
+    return _normalize_display_title(f"{series} {tag}" if series else tag)
 
 
 def media_library_title(data: dict) -> str:
