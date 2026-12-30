@@ -277,7 +277,7 @@ function manualSourceInfo(source, kind, label) {
   const k = kind || (isFile ? 'file' : 'dir');
   const text = label ? (label.startsWith('/') ? label : '/' + label) : (raw ? '/' + raw : '/');
   return {
-    kind: k === 'file' ? 'STRM' : (k === 'multi' ? '多选' : '目录'),
+    kind: k === 'auto' ? '新增' : (k === 'file' ? 'STRM' : (k === 'multi' ? '多选' : '目录')),
     label: text,
   };
 }

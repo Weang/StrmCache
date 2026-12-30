@@ -179,6 +179,11 @@ def default_config() -> dict:
             "strm_root": DEFAULT_STRM_ROOT,
             "strm_auto_refresh": True,
             "strm_refresh_minutes": 5,
+            "strm_watch_removed": False,
+            "strm_watch_added": False,
+            "strm_auto_cache_mode": "percent",
+            "strm_auto_cache_percent": 50,
+            "strm_auto_cache_minutes": 10,
             "trigger_percent": 80,
             "prefetch_minutes": 3,
             "parallel_caches": 2,
@@ -468,6 +473,9 @@ def normalize_config(raw, old: dict | None = None) -> dict:
         # 兼容旧配置：仅记录 strm_auto_refresh 开关时，开启默认 5 分钟，关闭视为间隔 0
         raw_refresh = 5 if _bool_field(pick("strm_auto_refresh", old_c.get("strm_auto_refresh", True)), True) else 0
     strm_refresh_minutes = _int_field(raw_refresh, "STRM 索引刷新间隔", 0, 1440)
+    auto_mode = str(pick("strm_auto_cache_mode", old_c.get("strm_auto_cache_mode", "percent")) or "").strip().lower()
+    if auto_mode not in ("percent", "minutes"):
+        auto_mode = "percent"
     cache = {
         "enabled": True,  # 播放缓存默认且始终开启，不提供关闭开关
         "prefetch_next": _bool_field(pick("prefetch_next", old_c["prefetch_next"]), True),
@@ -476,6 +484,15 @@ def normalize_config(raw, old: dict | None = None) -> dict:
         "strm_root": strm_root,
         "strm_auto_refresh": strm_refresh_minutes > 0,
         "strm_refresh_minutes": strm_refresh_minutes,
+        "strm_watch_removed": _bool_field(pick("strm_watch_removed", old_c.get("strm_watch_removed", False)), False),
+        "strm_watch_added": _bool_field(pick("strm_watch_added", old_c.get("strm_watch_added", False)), False),
+        "strm_auto_cache_mode": auto_mode,
+        "strm_auto_cache_percent": _int_field(
+            pick("strm_auto_cache_percent", old_c.get("strm_auto_cache_percent", 50)), "新增 STRM 自动缓存百分比", 1, 100
+        ),
+        "strm_auto_cache_minutes": _int_field(
+            pick("strm_auto_cache_minutes", old_c.get("strm_auto_cache_minutes", 10)), "新增 STRM 自动缓存分钟数", 1, 1440
+        ),
         "trigger_percent": _int_field(pick("trigger_percent", old_c["trigger_percent"]), "触发进度", 10, 100),
         "prefetch_minutes": _int_field(
             pick("prefetch_minutes", old_c.get("prefetch_minutes", 3)), "预取停止时长", 0, 720
@@ -1682,6 +1699,24 @@ class StrmIndex:
                 if u.port:
                     strm_to_port[fp] = u.port
             with self.lock:
+                old_rel_to_fp = dict(self.rel_to_fp)
+                old_strm_to_url = dict(self.strm_to_url)
+                old_url_to_strm = dict(self.url_to_strm)
+                new_rels, old_rels = set(rel_to_fp), set(old_rel_to_fp)
+                added = sorted(new_rels - old_rels)
+                removed = sorted(old_rels - new_rels)
+                changed = sorted(
+                    r for r in (new_rels & old_rels)
+                    if old_strm_to_url.get(old_rel_to_fp[r]) != strm_to_url.get(rel_to_fp[r])
+                )
+                removed_urls: set[str] = set()
+                for r in removed + changed:
+                    u = old_strm_to_url.get(old_rel_to_fp[r], "")
+                    if u:
+                        removed_urls.add(u)
+                for u, fp in old_url_to_strm.items():
+                    if u not in url_to_strm and fp not in set(strm_to_url):
+                        removed_urls.add(u)
                 self.url_to_strm = url_to_strm
                 self.strm_to_url = strm_to_url
                 self.strm_to_port = strm_to_port
@@ -1689,7 +1724,14 @@ class StrmIndex:
                 self.rel_to_fp = rel_to_fp
                 self.stem_to_fp = stem_to_fp
                 self.last_refresh = time.time()
-            log.info("STRM 索引已刷新: %d 条，用时 %.2fs，目录 %s", len(url_to_strm), time.time() - t0, self.root)
+            diff = {
+                "added": added + changed,
+                "removed": removed + changed,
+                "removed_urls": sorted(removed_urls),
+            }
+            log.info("STRM 索引已刷新: %d 条，新增 %d，删除 %d，变更 %d，用时 %.2fs，目录 %s",
+                     len(url_to_strm), len(added), len(removed), len(changed), time.time() - t0, self.root)
+            return diff
 
     def maybe_refresh(self, auto: bool = True, interval_sec: float | None = None):
         if not auto:
@@ -2186,7 +2228,7 @@ class Engine:
         self._maybe_refresh_index()
         fp = idx.fp_for_any_path(vol_path)
         if not fp and self._strm_refresh_sec() > 0 and time.time() - idx.last_refresh > 5:
-            idx.refresh()
+            self._refresh_index_apply()
             fp = idx.fp_for_any_path(vol_path)
         if not fp:
             # 媒体库自己的本地文件（如本地磁盘媒体）：不在 STRM/云盘索引里，不走缓存，直接透传
@@ -4034,8 +4076,8 @@ class Engine:
                  "继续当前下载" if res == "continue" else "重新开始", os.path.basename(unquote(path))[-60:])
         return res
 
-    def browse_strm(self, raw_path: str = "") -> dict:
-        """浏览 STRM 索引目录（目录 + .strm 文件），供手动预缓存选择目标。"""
+    def browse_strm(self, raw_path: str = "", preview: bool = False) -> dict:
+        """浏览 STRM 索引目录（目录 + .strm 文件），供手动预缓存选择目标与 STRM 预览。"""
         root = os.path.normpath(self.hub.cfg["cache"]["strm_root"])
         raw = str(raw_path or "").strip().replace("\\", "/")
         root_f = root.replace("\\", "/")
@@ -4069,16 +4111,41 @@ class Engine:
         parent = None
         if rel:
             parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        files_out = []
+        if preview and files_sorted:
+            idx = self.index
+            fps = [idx.fp_for_rel(rp) or os.path.join(root, rp.replace("/", os.sep)) for rp in files_sorted]
+            with ThreadPoolExecutor(max_workers=min(24, len(fps)), thread_name_prefix="strm-preview") as ex:
+                lines = list(ex.map(_read_strm_line, fps))
+            with self.lock:
+                cache_by_path = {ent.path: ent for ent in self.cache.values()}
+            for rp, line in zip(files_sorted, lines):
+                try:
+                    p = urlsplit(line).path if line else ""
+                except ValueError:
+                    p = ""
+                ent = cache_by_path.get(p) or cache_by_path.get(idx.url_for(idx.fp_for_rel(rp) or "") or "")
+                files_out.append({
+                    "name": os.path.basename(rp),
+                    "rel": rp,
+                    "display": display_title(rp, self.proxy_state.titles),
+                    "url": line,
+                    "cached_pct": round(ent.bytes_done * 100 / ent.total, 1) if ent and ent.total > 0 else 0,
+                    "cached": ent is not None,
+                })
+        else:
+            files_out = [{"name": os.path.basename(rp), "rel": rp,
+                          "display": display_title(rp, self.proxy_state.titles)} for rp in files_sorted]
         return {
             "root": os.path.abspath(root),
             "path": rel,
             "parent": parent,
             "dirs": dirs_sorted,
-            "files": [{"name": os.path.basename(rp), "rel": rp,
-                       "display": display_title(rp, self.proxy_state.titles)} for rp in files_sorted],
+            "files": files_out,
             "file_total": file_total,
             "truncated": truncated,
             "strm_total": len(rels),
+            "preview": preview,
         }
 
     def _manual_target_for(self, url_path: str, url_port: int = 0) -> str:
@@ -4098,7 +4165,7 @@ class Engine:
                     return r["target"]
         return preferred[0]["target"]
 
-    def start_manual_cache(self, source: str, mode: str, value=0, sources=None) -> dict:
+    def start_manual_cache(self, source: str, mode: str, value=0, sources=None, auto_tag: str = "") -> dict:
         c = self.hub.cfg["cache"]
         if not c["enabled"]:
             raise ConfigError("缓存已关闭，请先在「缓存与预取」中开启播放缓存")
@@ -4209,6 +4276,9 @@ class Engine:
             items.append(item)
         if all(it.get("status") == "failed" for it in items):
             raise ConfigError(items[0].get("error") or "没有可缓存的 STRM 文件")
+        if auto_tag:
+            source_kind = "auto"
+            source_label = "STRM 新增自动预缓存"
         now = time.time()
         created: list[dict] = []
         with self.jobs_lock:
@@ -5221,9 +5291,15 @@ class Engine:
 
     def refresh_index(self) -> dict:
         idx = self.index
-        idx.refresh()
+        diff = idx.refresh()
+        self._apply_strm_diff(diff)
         with idx.lock:
-            return {"entries": len(idx.url_to_strm), "root": idx.root}
+            return {
+                "entries": len(idx.url_to_strm),
+                "root": idx.root,
+                "added": len(diff.get("added") or []),
+                "removed": len(diff.get("removed") or []),
+            }
 
     def _strm_refresh_sec(self) -> float:
         """用户设定的 STRM 索引定时刷新间隔（秒）；0 表示仅在启动与手动重建时刷新。"""
@@ -5235,13 +5311,67 @@ class Engine:
         return max(0, minutes) * 60.0
 
     def _maybe_refresh_index(self):
+        self._refresh_index_apply()
+
+    def _refresh_index_apply(self):
+        """到达刷新间隔时重建 STRM 索引，并按监听设置处理增删变化。"""
         sec = self._strm_refresh_sec()
-        self.index.maybe_refresh(sec > 0, sec)
+        if sec <= 0 or time.time() - self.index.last_refresh <= sec:
+            return
+        self._apply_strm_diff(self.index.refresh())
+
+    def _apply_strm_diff(self, diff: dict):
+        """按 STRM 增删监听设置处理索引变化：删除对应缓存、或自动预缓存新增文件。"""
+        if not diff or not self.hub.cfg:
+            return
+        c = self.hub.cfg["cache"]
+        removed_urls = set(diff.get("removed_urls") or [])
+        added_rels = list(diff.get("added") or [])
+        removed_bases = {
+            (r[:-5] if r.lower().endswith(".strm") else r)
+            for r in (diff.get("removed") or [])
+        }
+        if c.get("strm_watch_removed") and (removed_urls or removed_bases):
+            def _is_stale(ent):
+                if ent.path in removed_urls:
+                    return True
+                rel = ent.rel_path
+                if rel.startswith("_Emby/"):
+                    tail = rel[6:]
+                    return any(tail.startswith(b + ".") for b in removed_bases)
+                return False
+            with self.dir_lock:
+                with self.lock:
+                    stale = [ent for ent in self.cache.values() if _is_stale(ent)]
+                    for ent in stale:
+                        self.cache.pop(ent.key, None)
+                        ent.removed = True
+                        ent.stop.set()
+                for ent in stale:
+                    self._remove_entry_files(ent)
+            if stale:
+                log.info("STRM 删除监听：移除 %d 个对应缓存", len(stale))
+            # 同步移出已失效 STRM 的手动预缓存任务
+            targets = {str(r.get("target") or "") for r in self.hub.cfg.get("routes", []) if r.get("target")}
+            for url in removed_urls:
+                for target in targets:
+                    self._drop_manual_for_key(cache_key(target, url), "STRM 文件已删除")
+        if c.get("strm_watch_added") and added_rels:
+            mode = "minutes" if c.get("strm_auto_cache_mode") == "minutes" else "percent"
+            value = int(c.get("strm_auto_cache_minutes", 10)) if mode == "minutes" else int(c.get("strm_auto_cache_percent", 50))
+            try:
+                res = self.start_manual_cache("", mode, value, sources=added_rels, auto_tag="strm_added")
+                log.info("STRM 新增监听：自动加入 %d 个预缓存任务（%s %s）",
+                         (res.get("count") or len(res.get("tasks") or [])), mode, value)
+            except Exception as e:  # noqa
+                log.warning("STRM 新增自动预缓存失败: %s", e)
 
     def _cleanup_loop(self):
         while True:
             time.sleep(3)
             try:
+                if self.hub.cfg:
+                    self._refresh_index_apply()
                 self._cleanup_once()
             except Exception as e:  # noqa
                 log.warning("清理任务出错: %s", e)
@@ -6034,7 +6164,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/api/strm/browse":
             qs = parse_qs(urlsplit(self.path).query)
             raw_path = (qs.get("path") or [""])[0]
-            self._json(200, hub.engine.browse_strm(raw_path))
+            preview = str((qs.get("preview") or [""])[0]).lower() in ("1", "true", "yes")
+            self._json(200, hub.engine.browse_strm(raw_path, preview=preview))
             return
         self._json(404, {"error": "not found"})
 
