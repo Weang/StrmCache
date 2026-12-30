@@ -3065,9 +3065,12 @@ class Engine:
                          goal_bytes: int = 0, manual: bool = False,
                          probe: tuple[int, dict] | None = None,
                          stop_event: threading.Event | None = None,
-                         for_play: bool = False) -> str:
+                         for_play: bool = False,
+                         index_only: bool = False,
+                         index_plan: dict | None = None) -> str:
         """缓存一个视频文件：自动预取下一集、播放整集拉取与手动预缓存共用。
-        for_play=True 时保留 kind=playing，按完整文件大小后台拉满。
+        for_play=True 时保留 kind=playing，按完整文件大小后台拉满；
+        index_only=True 时只下载容器索引分块（moov / Cues 等），不下载帧数据。
         返回 "done"（达到目标或已完整）/"stopped"/"failed"/"playing"/"skipped:<原因>"。"""
         key = cache_key(target, path)
         tag = "PLAYPULL" if for_play else "PREFETCH"
@@ -3128,7 +3131,10 @@ class Engine:
                     existing = None
             if existing is not None:
                 ent = existing
-                if manual:
+                if index_only:
+                    ent.goal_bytes = 0  # 索引分块目标在下方定位完成后设置
+                    ent.manual = manual
+                elif manual:
                     ent.goal_bytes = max(0, int(goal_bytes or 0))
                     ent.manual = True
                 else:
@@ -3141,7 +3147,7 @@ class Engine:
                     ent.goal_bytes if (manual and ent.goal_bytes > 0)
                     else self._prefetch_goal_bytes(key, total, ent)
                 )
-                if ent.status == "complete" or ent.bytes_done >= cur_goal:
+                if ent.status == "complete" or (not index_only and ent.bytes_done >= cur_goal):
                     ent.status = "complete" if ent.bytes_done >= total else "ready"
                     ent.last_meta_save = time.time()
                     ent.save_meta(ent.status == "complete")
@@ -3159,7 +3165,7 @@ class Engine:
                 rel = self.cache_rel_path(path, hdrs, key)
                 ent = CacheEntry(key, target, path, rel, total, chunk_size, hdrs, directory,
                                  kind="playing" if for_play else "prefetch")
-                ent.goal_bytes = max(0, int(goal_bytes or 0)) if manual else 0
+                ent.goal_bytes = 0 if index_only else (max(0, int(goal_bytes or 0)) if manual else 0)
                 ent.manual = manual
                 ent.trigger_reason = reason
                 self.cache[key] = ent
@@ -3167,6 +3173,19 @@ class Engine:
             self._remove_entry_files(stale)
         ent.last_access = time.time()
 
+        # 索引定位（index_only 时据此确定只下载哪些分块与目标准确字节数）
+        plan = ent.index_plan if isinstance(ent.index_plan, dict) and ent.index_plan.get("ranges") else None
+        if plan is None:
+            plan = index_plan if isinstance(index_plan, dict) and index_plan.get("ranges") else None
+        if plan is None:
+            plan = locate_index_plan(target, path, total, hdrs, chunk_size)
+        if ent.index_plan != plan:
+            ent.index_plan = plan
+        index_chunks = index_chunks_for_plan(plan, total, chunk_size, ent.n_chunks)
+        if index_only:
+            ent.goal_bytes = sum(min(total, (i + 1) * chunk_size) - i * chunk_size for i in index_chunks)
+
+        sfd = -1
         try:
             os.makedirs(os.path.dirname(ent.data_path), exist_ok=True)
             if resume:
@@ -3174,7 +3193,8 @@ class Engine:
                 fd = os.open(ent.data_path, os.O_RDWR)
             else:
                 fd = os.open(ent.data_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
-                ent.save_meta(False)
+            # 必须在缓存文件创建后写元数据，否则 save_meta 会认为文件被删除并清空元数据
+            ent.save_meta(False)
         except OSError as e:
             log.warning("PREFETCH 无法创建缓存文件 %s: %s", ent.data_path, e)
             with self.lock:
@@ -3205,25 +3225,19 @@ class Engine:
         # 索引/头信息定位：拿 STRM 路径的扩展名 / Content-Type（必要时嗅探文件头）判断容器类型，
         # 解析出索引在头部还是尾部及精确字节区间。第一阶段只缓存索引信息分块，
         # 等它们全部就绪后才开始缓存音视频帧数据（预取、播放拉取、手动预缓存共用）。
-        plan = ent.index_plan if isinstance(ent.index_plan, dict) and ent.index_plan.get("ranges") else None
-        if plan is None:
-            plan = locate_index_plan(target, path, total, hdrs, chunk_size)
-            ent.index_plan = plan
-            ent.save_meta(False)
-        index_chunks = index_chunks_for_plan(plan, total, chunk_size, ent.n_chunks)
         sfd = self._prepare_sidecar(ent, index_chunks)
         index_set = set(index_chunks)
         queued: set[int] = set()
         failed_idx: list[int] = []
-        data_chunks = [i for i in range(need_chunks) if i not in index_set]
-        log.info("%s 索引定位 kind=%s %s 字节范围=%s 分块=%s rel=%s", tag, plan.get("kind"),
-                 plan.get("label"), plan.get("ranges"), index_chunks[:24], ent.rel_path)
+        data_chunks = [] if index_only else [i for i in range(need_chunks) if i not in index_set]
+        log.info("%s 索引定位 kind=%s %s 字节范围=%s 分块=%s index_only=%s rel=%s", tag, plan.get("kind"),
+                 plan.get("label"), plan.get("ranges"), index_chunks[:24], index_only, ent.rel_path)
 
         def index_ready() -> bool:
             return all(ent.ready[i] for i in index_chunks)
 
         def goal_reached() -> bool:
-            return index_ready() and self._prefetch_reached(ent, total)
+            return index_ready() and (index_only or self._prefetch_reached(ent, total))
 
         def enqueue(idx: int):
             if idx < 0 or idx >= ent.n_chunks or idx in queued or ent.ready[idx]:
@@ -3252,9 +3266,15 @@ class Engine:
                         os.close(fd0)
                     except OSError:
                         pass
-            ent.mark_written(0, total)
+            if not index_only:
+                ent.mark_written(0, total)
             if for_play:
                 ent.status = "playing"
+            elif index_only:
+                ent.status = "complete" if ent.bytes_done >= total else "ready"
+                ent.failed_reason = ""
+                ent.last_meta_save = time.time()
+                ent.save_meta(ent.status == "complete")
             else:
                 ent.status = "complete"
                 ent.failed_reason = ""
@@ -4071,9 +4091,9 @@ class Engine:
         if not raw_list:
             raise ConfigError("请选择要缓存的文件夹或 STRM 文件")
         mode = str(mode or "").strip().lower()
-        if mode not in ("full", "percent", "minutes"):
-            raise ConfigError("缓存方式无效，仅支持全部 / 百分比 / 分钟")
-        if mode == "full":
+        if mode not in ("full", "percent", "minutes", "index"):
+            raise ConfigError("缓存方式无效，仅支持全部 / 百分比 / 分钟 / 文件索引")
+        if mode in ("full", "index"):
             value = 0
         else:
             sv = str(value if value is not None else "").strip()
@@ -4533,7 +4553,14 @@ class Engine:
             return {"status": "failed", "message": f"无法访问源站: {e}"}
         if total <= 0:
             return {"status": "failed", "message": "无法获取文件大小"}
-        if mode == "full":
+        index_plan = None
+        if mode == "index":
+            chunk_size = max(1024, CHUNK_SIZE_MB * 1048576)
+            index_plan = locate_index_plan(target, path, total, hdrs, chunk_size)
+            n_chunks = (total + chunk_size - 1) // chunk_size
+            index_chunks = index_chunks_for_plan(index_plan, total, chunk_size, n_chunks)
+            goal = sum(min(total, (i + 1) * chunk_size) - i * chunk_size for i in index_chunks)
+        elif mode == "full":
             goal = int(total)
         elif mode == "percent":
             goal = max(1, min(int(total), int(total * value / 100.0 + 0.5)))
@@ -4562,6 +4589,7 @@ class Engine:
             res = self._prefetch_runner(
                 target, path, reason, None, goal_bytes=goal, manual=True,
                 probe=(total, hdrs), stop_event=stop,
+                index_only=(mode == "index"), index_plan=index_plan,
             )
         except Exception as e:  # noqa
             with self.lock:

@@ -74,7 +74,7 @@
             <th style="width:190px">操作</th>
           </tr>
         </thead>
-        <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择文件夹或多选 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr></tbody>
+        <tbody id="manual-body"><tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择文件夹或多选 .strm 文件，按全部 / 百分比 / 分钟 / 文件索引缓存</td></tr></tbody>
       </table>
     </div>
     <p class="note">按「添加任务」分组显示，点击某个任务可查看组内每个 STRM 的缓存进度与速度；支持整个任务暂停、继续和取消；全部缓存完成后自动移出列表；任务会并行执行并在重启后续传；播放到未缓存完的文件时手动任务会显示「播放中暂停」并保留，文件交给播放拉取，播放结束后自动检查并继续未完成的缓存；失败的任务可点击「重试失败项」或详情中的「重试」重新缓存。</p>
@@ -130,7 +130,6 @@
       <button type="button" class="btn tiny ghost" id="manual-select-all" title="选中当前目录下的所有 .strm 文件">全选文件</button>
       <button type="button" class="btn tiny ghost" id="manual-clear-sel" title="清空已选择的文件夹和文件">清空选择</button>
     </div>
-    <div id="manual-selected" class="pick-selected">当前目标：文件夹 /</div>
     <div id="manual-list" class="pick-list"></div>
     <div class="pick-controls">
       <label for="manual-mode">缓存方式</label>
@@ -138,6 +137,7 @@
         <option value="full">全部缓存</option>
         <option value="percent">缓存百分比（%）</option>
         <option value="minutes">缓存几分钟</option>
+        <option value="index">仅缓存文件索引</option>
       </select>
       <input id="manual-value" class="input" type="number" min="1" max="100" step="1" placeholder="1~100" disabled>
     </div>
@@ -267,6 +267,7 @@ function manualBadge(status, reason) {
 function manualTargetLabel(mode, value) {
   if (mode === 'percent') return `前 ${value}%`;
   if (mode === 'minutes') return `前 ${value} 分钟`;
+  if (mode === 'index') return '仅文件索引';
   return '整集全部';
 }
 
@@ -381,7 +382,7 @@ function renderManual(d) {
   const mb = $('#manual-body');
   const groups = (d.cache && d.cache.manual_groups) || [];
   if (!groups.length) {
-    mb.innerHTML = '<tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择文件夹或多选 .strm 文件，按全部 / 百分比 / 分钟缓存</td></tr>';
+    mb.innerHTML = '<tr><td colspan="6" class="empty">暂无手动预缓存任务：可选择文件夹或多选 .strm 文件，按全部 / 百分比 / 分钟 / 文件索引缓存</td></tr>';
   } else {
     mb.innerHTML = groups.map(g => {
       const src = manualSourceInfo(g.source, g.source_kind, g.source_label);
@@ -418,10 +419,45 @@ let MANUAL_SELECTED = new Set();
 let MANUAL_BROWSE = null;
 let MANUAL_LOADED = false;
 
+const MANUAL_PREFS_KEY = 'strmcache_manual_cache_prefs';
+
+function saveManualPrefs() {
+  try {
+    const mode = $('#manual-mode').value;
+    const val = mode === 'percent' || mode === 'minutes' ? Number($('#manual-value').value) : 0;
+    localStorage.setItem(MANUAL_PREFS_KEY, JSON.stringify({ mode, value: val || 0 }));
+  } catch (e) {}
+}
+
+function restoreManualPrefs() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(MANUAL_PREFS_KEY) || '{}'); } catch (e) {}
+  manualModeState();
+  if (saved && ['full', 'percent', 'minutes', 'index'].includes(saved.mode)) {
+    $('#manual-mode').value = saved.mode;
+    if (saved.mode === 'percent' || saved.mode === 'minutes') {
+      const v = Number(saved.value);
+      const max = saved.mode === 'percent' ? 100 : 1440;
+      if (Number.isInteger(v) && v >= 1 && v <= max) $('#manual-value').value = String(v);
+    }
+  }
+  const mode = $('#manual-mode').value;
+  const input = $('#manual-value');
+  input.disabled = mode === 'full' || mode === 'index';
+  if (mode === 'percent') {
+    input.max = '100'; input.min = '1'; input.placeholder = '1~100';
+  } else if (mode === 'minutes') {
+    input.max = '1440'; input.min = '1'; input.placeholder = '1~1440';
+  } else {
+    input.value = '';
+  }
+  saveManualPrefs();
+}
+
 function manualModeState() {
   const mode = $('#manual-mode').value;
   const input = $('#manual-value');
-  input.disabled = mode === 'full';
+  input.disabled = mode === 'full' || mode === 'index';
   if (mode === 'percent') {
     input.max = '100'; input.min = '1'; input.placeholder = '1~100';
     if (!input.value || Number(input.value) > 100) input.value = '50';
@@ -431,6 +467,7 @@ function manualModeState() {
   } else {
     input.value = '';
   }
+  saveManualPrefs();
 }
 
 function renderManualModal(d) {
@@ -470,15 +507,11 @@ function renderManualModal(d) {
 }
 
 function updateManualSelection() {
-  const folder = '/' + MANUAL_PATH;
   const n = MANUAL_SELECTED.size;
   const startBtn = $('#manual-start');
   if (n > 0) {
-    const sample = Array.from(MANUAL_SELECTED).slice(0, 3).map(x => '/' + x).join('、');
-    $('#manual-selected').textContent = `已选择 ${n} 项：${sample}${n > 3 ? ' 等' : ''}`;
     startBtn.textContent = `缓存选中的 ${n} 项`;
   } else {
-    $('#manual-selected').textContent = `当前目标：文件夹 ${folder}（未选择任何项时缓存整个文件夹）`;
     startBtn.textContent = '缓存当前文件夹';
   }
 }
@@ -498,12 +531,13 @@ async function openManualModal(path) {
 
 async function startManualCache() {
   const mode = $('#manual-mode').value;
-  const value = mode === 'full' ? 0 : Number($('#manual-value').value);
-  if (mode !== 'full') {
+  const value = (mode === 'full' || mode === 'index') ? 0 : Number($('#manual-value').value);
+  if (mode === 'percent' || mode === 'minutes') {
     if (!Number.isInteger(value) || value < 1) { $('#manual-msg').textContent = '请输入正整数'; return; }
     if (mode === 'percent' && value > 100) { $('#manual-msg').textContent = '百分比需在 1~100 之间'; return; }
     if (mode === 'minutes' && value > 1440) { $('#manual-msg').textContent = '分钟数需在 1~1440 之间'; return; }
   }
+  saveManualPrefs();
   const body = { action: 'manual_cache', mode, value };
   if (MANUAL_SELECTED.size > 0) body.sources = Array.from(MANUAL_SELECTED);
   else body.source = MANUAL_PATH || '.';
@@ -644,6 +678,8 @@ document.addEventListener('mouseout', (e) => {
 window.addEventListener('scroll', () => $('#tip-pop').classList.add('hidden'), true);
 
 $('#manual-mode').addEventListener('change', manualModeState);
+$('#manual-value').addEventListener('change', saveManualPrefs);
+$('#manual-value').addEventListener('input', saveManualPrefs);
 $('#manual-value').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); startManualCache(); }
 });
@@ -654,8 +690,7 @@ document.addEventListener('click', async (e) => {
   if (e.target.closest('#btn-manual-new')) {
     MANUAL_SELECTED.clear();
     MANUAL_BROWSE = null;
-    $('#manual-mode').value = 'full';
-    manualModeState();
+    restoreManualPrefs();
     $('#manual-msg').textContent = '';
     openManualModal('');
     return;
@@ -885,6 +920,7 @@ async function saveParallelCaches() {
   }
 }
 
+restoreManualPrefs();
 switchHomePane(initialHomePane(), false);
 initPage({ onConfig: renderParallelCaches, onOverview: renderOverview, pollMs: 1000 });
 $('#c-parallel').addEventListener('change', saveParallelCaches);
